@@ -190,7 +190,7 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
                 <p className={ytdlp?.available ? undefined : "tone-bad-text"}>
                   {ytdlp ? (ytdlp.available ? ytdlp.version?.replace(/^bundled:\s*/, "") : "Can't start") : "Checking…"}
                 </p>
-                <p className="hint">YouTube changes often. A newer yt-dlp is the usual fix when downloads start failing. It's checked once a day.</p>
+                <p className="hint">Sites change often. A newer yt-dlp is the usual fix when downloads start failing. It's checked once a day.</p>
                 <div className="inline-actions">
                   <button type="button" className="button small" disabled={updating} onClick={() => void updateTools()}>
                     Check for update

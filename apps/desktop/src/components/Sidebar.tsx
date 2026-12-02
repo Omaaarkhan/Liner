@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { ExtractionJobRecord, PreflightReport, Settings } from "@audio-ripper/shared";
 import { inView, VIEWS, type ViewId } from "../lib/jobs";
 import { ActiveIcon, CheckIcon, DownloadIcon, FailedIcon, FolderIcon, GearIcon, ReviewIcon } from "./Icons";
@@ -24,7 +25,7 @@ function shortenPath(folder: string): string {
   return folder.replace(/^\/Users\/[^/]+/, "~").replace(/^[A-Z]:\\Users\\[^\\]+/i, "~");
 }
 
-export function Sidebar({ jobs, view, onViewChange, settings, preflight, onOpenFolder, onOpenSettings }: SidebarProps) {
+function SidebarView({ jobs, view, onViewChange, settings, preflight, onOpenFolder, onOpenSettings }: SidebarProps) {
   const toolsMissing = preflight?.binaries.filter((item) => !item.available) ?? [];
 
   return (
@@ -73,3 +74,5 @@ export function Sidebar({ jobs, view, onViewChange, settings, preflight, onOpenF
     </aside>
   );
 }
+
+export const Sidebar = memo(SidebarView);

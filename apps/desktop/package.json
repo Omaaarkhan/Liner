@@ -2,7 +2,7 @@
   "name": "@audio-ripper/desktop",
   "version": "0.2.3",
   "private": true,
-  "description": "Desktop app for high-fidelity YouTube audio extraction and metadata tagging",
+  "description": "Desktop app that saves YouTube and SoundCloud links as tagged, high-quality audio",
   "author": "Omar",
   "type": "module",
   "main": "dist-electron/main.js",

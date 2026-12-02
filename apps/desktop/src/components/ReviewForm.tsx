@@ -56,7 +56,7 @@ function initialCandidateIndex(job: ExtractionJobRecord): number {
 }
 
 /**
- * The review step: compares what the video title says with the chosen match,
+ * The review step: compares what the link's title says with the chosen match,
  * lets the user edit the result, and picks the cover art.
  */
 export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage }: ReviewFormProps) {
@@ -191,9 +191,9 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
             <label key={`${item.source}-${item.metadata.mbid ?? i}`} className={`candidate${i === index ? " is-on" : ""}`}>
               <input type="radio" name="candidate" checked={i === index} onChange={() => setIndex(i)} />
               <span className="candidate-text">
-                <span>{item.source === "youtube" ? "Use the video title" : `${valueOf(item.metadata, "album") || item.metadata.title}${item.metadata.year ? ` (${item.metadata.year})` : ""}`}</span>
+                <span>{item.source === "youtube" ? "Use the title from the link" : `${valueOf(item.metadata, "album") || item.metadata.title}${item.metadata.year ? ` (${item.metadata.year})` : ""}`}</span>
                 <small>
-                  {sourceLabel(item)}
+                  {sourceLabel(item, job.videoInfo?.site)}
                   {item.source === "musicbrainz" ? `, ${item.metadata.artist}` : ""}
                 </small>
               </span>
@@ -207,7 +207,7 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
         <thead>
           <tr>
             <td />
-            <th scope="col">From the video</th>
+            <th scope="col">From the link</th>
             <th scope="col">Will be saved as</th>
           </tr>
         </thead>
@@ -233,7 +233,7 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
             {job.videoInfo?.thumbnail ? (
               <button type="button" role="radio" aria-checked={artwork === "video"} className="art-option" onClick={() => setArtwork("video")}>
                 <img src={job.videoInfo.thumbnail} alt="" />
-                <span>Video frame</span>
+                <span>Thumbnail</span>
               </button>
             ) : null}
             <button
