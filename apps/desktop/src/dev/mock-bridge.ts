@@ -92,6 +92,7 @@ let jobs: ExtractionJobRecord[] = [
     request: { url: "https://www.youtube.com/watch?v=trim1", outputRoot: "/Users/you/Music/Liner", qualityMode: "mp3_320_export", embedArtwork: true, trim: true },
     videoInfo: {
       id: "trim1",
+      site: "YouTube",
       title: "Harbour Choir - Lantern Song (Live at the Old Pier)",
       channel: "Harbour Choir",
       webpageUrl: "https://www.youtube.com/watch?v=trim1",
@@ -105,6 +106,7 @@ let jobs: ExtractionJobRecord[] = [
     createdAt: iso(2),
     videoInfo: {
       id: "rev1",
+      site: "YouTube",
       title: "Juniper Static - Low Tide Radio (Official Visualizer)",
       channel: "Juniper Static",
       webpageUrl: "https://www.youtube.com/watch?v=rev1",
@@ -120,6 +122,7 @@ let jobs: ExtractionJobRecord[] = [
     progress: { fraction: 0.64, downloadedBytes: 6.1 * 1048576, totalBytes: 9.5 * 1048576, etaSeconds: 8 },
     videoInfo: {
       id: "dl1",
+      site: "YouTube",
       title: "Odessa Vale - Paper Lanterns",
       channel: "Odessa Vale",
       webpageUrl: "https://www.youtube.com/watch?v=dl1",
@@ -135,6 +138,7 @@ let jobs: ExtractionJobRecord[] = [
     metadataCandidates: [{ ...reviewCandidates[0], metadata: { title: "Night Swim", artist: "Marlowe & the Tides", album: "Harbour Lights", trackNumber: 4, year: 2022 } }],
     videoInfo: {
       id: "done1",
+      site: "YouTube",
       title: "Marlowe & the Tides - Night Swim",
       channel: "Marlowe & the Tides",
       webpageUrl: "https://www.youtube.com/watch?v=done1",
@@ -143,12 +147,30 @@ let jobs: ExtractionJobRecord[] = [
       selectedFormat: { formatId: "251", ext: "webm", acodec: "opus", abr: 160, audioQualityScore: 160 }
     }
   }),
+  baseJob("sc1", {
+    createdAt: iso(25),
+    outputPath: "/Users/you/Music/Liner/Fern Hollow/Soft Machines/01 - Glasswork.m4a",
+    selectedMetadata: { title: "Glasswork", artist: "Fern Hollow", album: "Soft Machines", trackNumber: 1, year: 2023, genre: "Electronic" },
+    metadataCandidates: [{ ...reviewCandidates[0], metadata: { title: "Glasswork", artist: "Fern Hollow", album: "Soft Machines", trackNumber: 1, year: 2023 } }],
+    request: { url: "https://soundcloud.com/fern-hollow/glasswork", outputRoot: "/Users/you/Music/Liner", qualityMode: "source_fidelity", embedArtwork: true },
+    videoInfo: {
+      id: "sc1",
+      site: "SoundCloud",
+      title: "Fern Hollow - Glasswork",
+      channel: "Fern Hollow",
+      webpageUrl: "https://soundcloud.com/fern-hollow/glasswork",
+      thumbnail: art("#3b1f5c", "#f2a65a"),
+      duration: 214,
+      selectedFormat: { formatId: "hls_aac_160", ext: "m4a", acodec: "aac", abr: 160, audioQualityScore: 160 }
+    }
+  }),
   baseJob("vid1", {
     createdAt: iso(90),
     request: { url: "https://www.youtube.com/watch?v=vid1", outputRoot: "/Users/you/Music/Liner", qualityMode: "video_mp4", embedArtwork: false },
     outputPath: "/Users/you/Music/Liner/Videos/Studio Session No. 4.mp4",
     videoInfo: {
       id: "vid1",
+      site: "YouTube",
       title: "Studio Session No. 4",
       channel: "The Allotments",
       webpageUrl: "https://www.youtube.com/watch?v=vid1",

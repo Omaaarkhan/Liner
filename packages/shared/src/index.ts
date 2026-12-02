@@ -2,6 +2,11 @@ export type QualityMode = "source_fidelity" | "mp3_320_export" | "video_mp4";
 export type DownloadSpeedProfile = "safe" | "balanced" | "aggressive";
 export type ThemePreference = "system" | "light" | "dark";
 
+/**
+ * Where a set of tags came from. "youtube" means the link's own details (its title,
+ * uploader and any song details the site published), whichever site it is; the name
+ * is kept because saved history uses it.
+ */
 export type MetadataSource = "youtube" | "musicbrainz";
 
 export type JobStatus =
@@ -95,6 +100,14 @@ export interface YouTubeVideoInfo {
   thumbnail?: string;
   duration?: number;
   selectedFormat: YouTubeFormatInfo;
+  /** Display name of the site the link came from, e.g. "YouTube" or "SoundCloud". */
+  site?: string;
+  /** Song details the site itself published, when it has them (SoundCloud, YouTube Music). */
+  track?: string;
+  artist?: string;
+  album?: string;
+  releaseYear?: number;
+  genre?: string;
 }
 
 export interface ProbeAudioInfo {
@@ -157,6 +170,8 @@ export interface ResolveCandidatesInput {
 export interface ResolveCandidatesOutput {
   candidates: MetadataCandidate[];
   autoSelected?: MetadataCandidate;
+  /** Set when MusicBrainz could not be searched, so only the link's own details are offered. */
+  lookupError?: string;
 }
 
 export interface ChooseMetadataInput {

@@ -92,7 +92,7 @@ function bestMatchLabel(job: ExtractionJobRecord): string {
 }
 
 const EMPTY_COPY: Record<ViewId, { title: string; body: string }> = {
-  all: { title: "Nothing downloaded yet", body: "Copy a YouTube link, then paste it anywhere in this window." },
+  all: { title: "Nothing downloaded yet", body: "Copy a YouTube or SoundCloud link, then paste it anywhere in this window." },
   active: { title: "Nothing is downloading", body: "New downloads show their progress here." },
   review: { title: "Nothing needs review", body: "Downloads you asked to trim, and matches below your threshold, wait here for you." },
   finished: { title: "No finished downloads", body: "Saved files appear here with a link to their folder." },

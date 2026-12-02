@@ -16,7 +16,9 @@ interface YtDlpFormat {
   filesize?: number;
 }
 
-interface YtDlpDump {
+/** The chosen format's fields are merged into the top level when -f is passed. */
+interface YtDlpDump extends YtDlpFormat {
+  _type?: string;
   id?: string;
   title?: string;
   uploader?: string;
@@ -26,7 +28,64 @@ interface YtDlpDump {
   thumbnail?: string;
   duration?: number;
   formats?: YtDlpFormat[];
+  extractor_key?: string;
+  track?: string;
+  artist?: string;
+  artists?: string[];
+  album?: string;
+  genre?: string;
+  genres?: string[];
+  release_year?: number;
+  release_date?: string;
 }
+
+/** A JavaScript runtime yt-dlp may use to solve YouTube's player challenges. */
+export interface YtDlpJsRuntime {
+  /** A runtime name yt-dlp knows: "node", "deno", "bun" or "quickjs". */
+  name: string;
+  path: string;
+  /** Extra environment the runtime needs, e.g. ELECTRON_RUN_AS_NODE for Electron. */
+  env?: NodeJS.ProcessEnv;
+}
+
+let jsRuntime: YtDlpJsRuntime | undefined;
+
+/**
+ * Offers yt-dlp a JavaScript runtime that ships with the app. yt-dlp needs one for
+ * YouTube and only looks for Deno on the PATH by default, which an app opened from
+ * the Finder or Start menu rarely has. A Deno the user installed still wins.
+ */
+export function setYtDlpJsRuntime(runtime: YtDlpJsRuntime | undefined): void {
+  jsRuntime = runtime;
+}
+
+function runtimeArgs(): string[] {
+  return jsRuntime ? ["--js-runtimes", `${jsRuntime.name}:${jsRuntime.path}`] : [];
+}
+
+function runtimeEnv(): NodeJS.ProcessEnv | undefined {
+  return jsRuntime?.env ? { ...process.env, ...jsRuntime.env } : undefined;
+}
+
+const YOUTUBE_HOSTS = /(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/i;
+
+/** The alternate-client retries only mean something to YouTube. */
+export function isYouTubeUrl(url: string): boolean {
+  try {
+    return YOUTUBE_HOSTS.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+const SITE_NAMES: Record<string, string> = { Youtube: "YouTube", Soundcloud: "SoundCloud" };
+
+/**
+ * Audio is chosen by yt-dlp, which knows things a bitrate sort does not: it skips
+ * YouTube's volume-levelled ("DRC") copies and dubbed tracks. Stereo comes first
+ * because surround streams are three times the size and many players reject them.
+ */
+export const AUDIO_FORMAT_SELECTOR = "ba[audio_channels<=?2]/ba/b";
 
 interface DownloadPlan {
   format: string;
@@ -127,18 +186,42 @@ function selectBestVideoFormat(formats: YtDlpFormat[] = []): YouTubeFormatInfo {
   };
 }
 
-async function runYtDlpJsonDump(url: string): Promise<{ dump: YtDlpDump; raw: string }> {
+async function runYtDlpJsonDump(
+  url: string,
+  qualityMode: QualityMode,
+  signal?: AbortSignal
+): Promise<{ dump: YtDlpDump; raw: string }> {
   const ytdlp = resolveBinaryCommand("yt-dlp");
-  const baseArgs = ["--dump-single-json", "--no-playlist", url];
+  // --flat-playlist makes a playlist link answer at once instead of extracting every entry.
+  const baseArgs = [...runtimeArgs(), "--dump-single-json", "--no-playlist", "--flat-playlist"];
+  if (qualityMode !== "video_mp4") {
+    baseArgs.push("-f", AUDIO_FORMAT_SELECTOR);
+  }
+  const options = { signal, env: runtimeEnv() };
 
   try {
-    const result = await runCommand(ytdlp, baseArgs);
+    const result = await runCommand(ytdlp, [...baseArgs, url], options);
     return { dump: JSON.parse(result.stdout) as YtDlpDump, raw: result.stdout };
-  } catch {
-    const fallbackArgs = ["--dump-single-json", "--no-playlist", "--extractor-args", "youtube:player_client=android", url];
-    const result = await runCommand(ytdlp, fallbackArgs);
+  } catch (error: unknown) {
+    if (signal?.aborted || !isYouTubeUrl(url)) {
+      throw error;
+    }
+    const result = await runCommand(ytdlp, [...baseArgs, "--extractor-args", "youtube:player_client=android", url], options);
     return { dump: JSON.parse(result.stdout) as YtDlpDump, raw: result.stdout };
   }
+}
+
+/** The format yt-dlp chose, read from the top level of the dump. */
+function chosenAudioFormat(dump: YtDlpDump): YouTubeFormatInfo | undefined {
+  if (!dump.format_id || !dump.acodec || dump.acodec === "none") {
+    return undefined;
+  }
+  return toFormatInfo(dump) ?? undefined;
+}
+
+function releaseYear(dump: YtDlpDump): number | undefined {
+  const year = dump.release_year ?? Number.parseInt(dump.release_date?.slice(0, 4) ?? "", 10);
+  return Number.isFinite(year) && year > 0 ? year : undefined;
 }
 
 export interface AnalyzeResult {
@@ -153,9 +236,16 @@ export interface AnalyzeResult {
 export async function analyzeVideo(
   url: string,
   qualityMode: QualityMode = "source_fidelity",
-  tempDir?: string
+  tempDir?: string,
+  signal?: AbortSignal
 ): Promise<AnalyzeResult> {
-  const { dump: parsed, raw } = await runYtDlpJsonDump(url);
+  const { dump: parsed, raw } = await runYtDlpJsonDump(url, qualityMode, signal);
+
+  if (parsed._type === "playlist" || parsed._type === "multi_video") {
+    throw new YouTubeExtractionError(
+      "This link is a playlist or set. Liner saves one video or track at a time, so open the one you want and paste its link."
+    );
+  }
 
   if (!parsed.id || !parsed.title || !parsed.webpage_url) {
     throw new YouTubeExtractionError("yt-dlp did not return the required video metadata.");
@@ -178,7 +268,16 @@ export async function analyzeVideo(
       webpageUrl: parsed.webpage_url,
       thumbnail: parsed.thumbnail,
       duration: parsed.duration,
-      selectedFormat: qualityMode === "video_mp4" ? selectBestVideoFormat(parsed.formats) : selectBestAudioFormat(parsed.formats)
+      selectedFormat:
+        qualityMode === "video_mp4"
+          ? selectBestVideoFormat(parsed.formats)
+          : chosenAudioFormat(parsed) ?? selectBestAudioFormat(parsed.formats),
+      site: parsed.extractor_key ? SITE_NAMES[parsed.extractor_key] ?? parsed.extractor_key : undefined,
+      track: parsed.track,
+      artist: parsed.artist ?? parsed.artists?.join(", "),
+      album: parsed.album,
+      releaseYear: releaseYear(parsed),
+      genre: parsed.genres?.[0] ?? parsed.genre
     }
   };
 }
@@ -314,7 +413,8 @@ async function executeDownloadPlans(
   signal: AbortSignal | undefined,
   onLog: ((line: string) => void) | undefined
 ): Promise<void> {
-  const uniquePlans = dedupePlans(plans);
+  // Plans that switch YouTube client would only repeat the same request on any other site.
+  const uniquePlans = dedupePlans(plans.filter((plan) => !plan.extractorArgs || isYouTubeUrl(source.url)));
   let lastError: unknown;
 
   for (const plan of uniquePlans) {
@@ -338,12 +438,16 @@ async function executeDownloadPlans(
       try {
         await runCommand(ytdlp, args, {
           signal,
+          env: runtimeEnv(),
           onStdout: onLog,
           onStderr: onLog
         });
         return;
       } catch (error: unknown) {
         lastError = error;
+        if (signal?.aborted) {
+          throw error;
+        }
         if (isNonRetryableDownloadError(error)) {
           break;
         }
@@ -371,13 +475,13 @@ export async function downloadAudio(args: DownloadAudioArgs): Promise<string> {
       notice: "Download fallback: retrying selected format with alternate YouTube client."
     },
     {
-      format: "bestaudio/b",
+      format: AUDIO_FORMAT_SELECTOR,
       extractorArgs: "youtube:player_client=android",
       fragments: [1],
       notice: "Download fallback: retrying with alternate YouTube client."
     },
     {
-      format: "bestaudio/b",
+      format: AUDIO_FORMAT_SELECTOR,
       fragments: [1],
       notice: "Download fallback: requested audio format unavailable; retrying with best available audio."
     }
@@ -386,7 +490,7 @@ export async function downloadAudio(args: DownloadAudioArgs): Promise<string> {
   await executeDownloadPlans(
     ytdlp,
     plans,
-    withBundledFfmpeg(["--no-playlist", ...PROGRESS_ARGS]),
+    withBundledFfmpeg([...runtimeArgs(), "--no-playlist", ...PROGRESS_ARGS]),
     outputTemplate,
     { url: args.url, infoJsonPath: args.infoJsonPath },
     args.signal,
@@ -436,7 +540,7 @@ export async function downloadVideoAsMp4(args: DownloadVideoArgs): Promise<strin
   await executeDownloadPlans(
     ytdlp,
     plans,
-    withBundledFfmpeg(["--no-playlist", "--merge-output-format", "mp4", "--remux-video", "mp4", ...PROGRESS_ARGS]),
+    withBundledFfmpeg([...runtimeArgs(), "--no-playlist", "--merge-output-format", "mp4", "--remux-video", "mp4", ...PROGRESS_ARGS]),
     outputTemplate,
     { url: args.url, infoJsonPath: args.infoJsonPath },
     args.signal,

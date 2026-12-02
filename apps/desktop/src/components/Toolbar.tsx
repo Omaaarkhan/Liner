@@ -30,7 +30,7 @@ export const Toolbar = forwardRef<HTMLInputElement, ToolbarProps>(function Toolb
     >
       <label className="url-field">
         <LinkIcon className="url-icon" />
-        <span className="visually-hidden">YouTube link</span>
+        <span className="visually-hidden">Link</span>
         <input
           ref={inputRef}
           id="url"
@@ -38,7 +38,7 @@ export const Toolbar = forwardRef<HTMLInputElement, ToolbarProps>(function Toolb
           value={url}
           spellCheck={false}
           autoComplete="off"
-          placeholder="Paste a YouTube link"
+          placeholder="Paste a YouTube or SoundCloud link"
           onChange={(event) => onUrlChange(event.target.value)}
         />
         {!url ? <kbd className="url-hint">{pasteShortcut}</kbd> : null}
