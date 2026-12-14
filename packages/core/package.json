@@ -14,6 +14,6 @@
     "@audio-ripper/shared": "0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11"
+    "@types/node": "^26.6.12"
   }
 }
