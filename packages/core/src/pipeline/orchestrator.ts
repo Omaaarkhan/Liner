@@ -47,6 +47,11 @@ interface PendingTrimContext {
 const LOG_FLUSH_MS = 200;
 const PROGRESS_EMIT_MS = 150;
 const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
+/**
+ * Downloads that run at once; the rest wait their turn as "queued". More than a few
+ * mostly compete with each other for the connection and get the sites to throttle.
+ */
+const MAX_CONCURRENT_JOBS = 3;
 
 /** Audio details come straight from the format yt-dlp chose, so no separate probe is needed. */
 function probeInfoFromFormat(video: YouTubeVideoInfo): ProbeAudioInfo {
@@ -67,13 +72,15 @@ function nowIso(): string {
 
 function errorMessage(error: unknown): string {
   if (error instanceof CommandExecutionError) {
-    const firstStderrLine = error.stderr
+    const lines = error.stderr
       .split("\n")
       .map((line) => line.trim())
-      .find((line) => line.length > 0);
+      .filter((line) => line.length > 0);
+    // yt-dlp prints warnings before the line that says what went wrong.
+    const reason = lines.find((line) => line.startsWith("ERROR:")) ?? lines[0];
 
-    if (firstStderrLine) {
-      return `${error.message}. ${firstStderrLine}`;
+    if (reason) {
+      return `${error.message}. ${reason}`;
     }
   }
 
@@ -99,6 +106,11 @@ export class DownloadOrchestrator extends EventEmitter {
   private readonly pendingLogLines = new Map<string, string[]>();
   private logFlushTimer: NodeJS.Timeout | undefined;
   private readonly lastProgressEmit = new Map<string, number>();
+  /** Jobs waiting for a free slot, oldest first. */
+  private readonly queue: string[] = [];
+  private runningJobs = 0;
+  /** Tag searches started while the file was still downloading. */
+  private readonly matches = new Map<string, Promise<ResolveCandidatesOutput>>();
 
   constructor(options: DownloadOrchestratorOptions) {
     super();
@@ -327,25 +339,58 @@ export class DownloadOrchestrator extends EventEmitter {
 
     await this.persistAndEmit(job);
 
-    void this.runJob(jobId).catch(async (error: unknown) => {
-      if (!this.jobs.has(jobId)) {
-        return;
-      }
-
-      const message = errorMessage(error);
-      this.appendLog(jobId, `ERROR: ${message}`);
-
-      try {
-        await this.updateJob(jobId, {
-          status: "failed",
-          error: message
-        });
-      } catch {
-        // Job might have been deleted from history while the task was stopping.
-      }
-    });
+    this.queue.push(jobId);
+    this.startQueuedJobs();
 
     return job;
+  }
+
+  /** Starts waiting jobs while there are free slots. */
+  private startQueuedJobs(): void {
+    while (this.runningJobs < MAX_CONCURRENT_JOBS && this.queue.length > 0) {
+      const jobId = this.queue.shift();
+      // Cancelled or removed while it waited.
+      if (!jobId || this.jobs.get(jobId)?.status !== "queued") {
+        continue;
+      }
+
+      this.runningJobs += 1;
+      void this.runJob(jobId)
+        .catch((error: unknown) => this.failJob(jobId, error))
+        .finally(() => {
+          this.runningJobs -= 1;
+          this.startQueuedJobs();
+        });
+    }
+  }
+
+  private async failJob(jobId: string, error: unknown): Promise<void> {
+    this.matches.delete(jobId);
+    // A cancelled job stops its tools, which surfaces here as an error; it is not a failure.
+    const job = this.jobs.get(jobId);
+    if (!job || job.status === "cancelled") {
+      return;
+    }
+
+    const message = errorMessage(error);
+    this.appendLog(jobId, `ERROR: ${message}`);
+
+    try {
+      await this.updateJob(jobId, {
+        status: "failed",
+        error: message
+      });
+    } catch {
+      // Job might have been deleted from history while the task was stopping.
+    }
+  }
+
+  /** Begins the tag search as soon as the link's details are known, alongside the download. */
+  private startMatching(jobId: string, videoInfo: YouTubeVideoInfo, signal: AbortSignal): void {
+    const match = resolveCandidatesFromVideo(videoInfo, signal);
+    // The result is collected later; a cancelled search must not count as an unhandled error.
+    match.catch(() => undefined);
+    this.matches.set(jobId, match);
   }
 
   async cancelJob(jobId: string): Promise<ExtractionJobRecord | undefined> {
@@ -374,6 +419,7 @@ export class DownloadOrchestrator extends EventEmitter {
       controller.abort();
       this.controllers.delete(jobId);
     }
+    this.matches.delete(jobId);
 
     if (this.pendingChoices.has(jobId)) {
       const pending = this.pendingChoices.get(jobId);
@@ -404,6 +450,7 @@ export class DownloadOrchestrator extends EventEmitter {
 
     this.jobs.delete(jobId);
     this.controllers.delete(jobId);
+    this.matches.delete(jobId);
 
     const pending = this.pendingChoices.get(jobId);
     this.pendingChoices.delete(jobId);
@@ -436,6 +483,8 @@ export class DownloadOrchestrator extends EventEmitter {
     }
     this.pendingChoices.clear();
     this.pendingTrims.clear();
+    this.matches.clear();
+    this.queue.length = 0;
 
     this.jobs.clear();
     await this.historyStore.clear();
@@ -488,13 +537,21 @@ export class DownloadOrchestrator extends EventEmitter {
       }
 
       tempDir = await mkdtemp(path.join(os.tmpdir(), "audio-ripper-"));
-      const { videoInfo, infoJsonPath } = await analyzeVideo(existing.request.url, existing.request.qualityMode, tempDir);
+      const { videoInfo, infoJsonPath } = await analyzeVideo(
+        existing.request.url,
+        existing.request.qualityMode,
+        tempDir,
+        controller.signal
+      );
       await this.updateJob(jobId, {
         status: "downloading",
         videoInfo
       });
 
       const video = existing.request.qualityMode === "video_mp4";
+      if (!video) {
+        this.startMatching(jobId, videoInfo, controller.signal);
+      }
       const downloadedPath = video
         ? await downloadVideoAsMp4({
             url: existing.request.url,
@@ -569,12 +626,25 @@ export class DownloadOrchestrator extends EventEmitter {
       probeInfo
     });
 
-    const metadataResolution = await resolveCandidatesFromVideo(videoInfo);
+    // Usually finished already: the search ran while the file was downloading.
+    const earlyMatch = this.matches.get(jobId);
+    this.matches.delete(jobId);
+    const metadataResolution = await (earlyMatch ?? resolveCandidatesFromVideo(videoInfo, this.controllers.get(jobId)?.signal));
     // Compare the top candidate with the user's own threshold, not the resolver's default.
     const bestCandidate = metadataResolution.candidates[0];
 
+    const warnings = [...existing.warnings];
+    if (metadataResolution.lookupError) {
+      this.appendLog(jobId, `Tag search failed: ${metadataResolution.lookupError}. Offering the link's own details instead.`);
+      warnings.push({
+        code: "metadata_lookup_failed",
+        message: `MusicBrainz could not be searched (${metadataResolution.lookupError}), so only the link's own details are offered.`
+      });
+    }
+
     await this.updateJob(jobId, {
-      metadataCandidates: metadataResolution.candidates
+      metadataCandidates: metadataResolution.candidates,
+      warnings
     });
 
     if (!bestCandidate || bestCandidate.score < this.settings.metadataAutoSelectThreshold) {

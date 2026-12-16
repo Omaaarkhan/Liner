@@ -99,7 +99,7 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
   const [saving, setSaving] = useState<"clip" | "whole" | null>(null);
   const [width, setWidth] = useState(320);
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
-  // Audio-only downloads show a muted YouTube stream as the picture, kept in step with the audio.
+  // Audio-only downloads show a muted video stream as the picture, kept in step with the audio.
   const pictureRef = useRef<HTMLVideoElement>(null);
   const [pictureFailed, setPictureFailed] = useState(false);
   const trackRef = useRef<HTMLDivElement>(null);

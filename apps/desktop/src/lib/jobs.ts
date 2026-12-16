@@ -112,7 +112,7 @@ export const FORMAT_LABELS: Record<QualityMode, string> = {
 };
 
 export const FORMAT_DESCRIPTIONS: Record<QualityMode, string> = {
-  source_fidelity: "Best audio YouTube has, kept as is (usually Opus or AAC)",
+  source_fidelity: "Best audio the site has, kept as is (usually Opus or AAC)",
   mp3_320_export: "Converted to MP3 at 320 kbps, plays everywhere",
   video_mp4: "Video and audio as an MP4 file"
 };
@@ -206,8 +206,11 @@ export function audioSummary(job: ExtractionJobRecord): string {
   return [[codecLabel, kbps].filter(Boolean).join(" "), duration].filter(Boolean).join(", ");
 }
 
-export function sourceLabel(candidate: MetadataCandidate): string {
-  return candidate.source === "musicbrainz" ? "MusicBrainz" : "From YouTube";
+export function sourceLabel(candidate: MetadataCandidate, site?: string): string {
+  if (candidate.source === "musicbrainz") {
+    return "MusicBrainz";
+  }
+  return site ? `From ${site}` : "From the link";
 }
 
 export function fileName(filePath: string | undefined): string {

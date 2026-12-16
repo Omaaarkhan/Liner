@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { ExtractionJobRecord, MetadataCandidate, TrimRange, TrimSource } from "@audio-ripper/shared";
 import {
   audioSummary,
@@ -137,7 +137,7 @@ function Details({ job }: { job: ExtractionJobRecord }) {
   );
 }
 
-export function Inspector({ job, threshold, revealLabel, onApplyMetadata, loadTrimSource, onApplyTrim, onCancel, onRetry, onRemove, onReveal, onMessage }: InspectorProps) {
+function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimSource, onApplyTrim, onCancel, onRetry, onRemove, onReveal, onMessage }: InspectorProps) {
   const [editing, setEditing] = useState(false);
 
   useEffect(() => setEditing(false), [job?.jobId]);
@@ -253,3 +253,5 @@ export function Inspector({ job, threshold, revealLabel, onApplyMetadata, loadTr
     </aside>
   );
 }
+
+export const Inspector = memo(InspectorView);

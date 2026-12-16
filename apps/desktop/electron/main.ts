@@ -22,6 +22,7 @@ import {
   compareYtDlpVersions,
   DownloadOrchestrator,
   readInstalledYtDlp,
+  setYtDlpJsRuntime,
   ytDlpAssetName
 } from "@audio-ripper/core";
 import type {
@@ -70,6 +71,31 @@ function configureBundledBinaries(): void {
 }
 
 configureBundledBinaries();
+
+/**
+ * The Electron binary to run as plain Node. On macOS that is the helper inside the
+ * app bundle ("Liner Helper", or "Electron Helper" in development), because it
+ * never shows in the Dock; everywhere else it is the app's own executable.
+ */
+function nodeCapableBinary(): string {
+  if (isMac) {
+    const name = `${path.basename(process.execPath)} Helper`;
+    const helper = path.join(path.dirname(process.execPath), "..", "Frameworks", `${name}.app`, "Contents", "MacOS", name);
+    if (existsSync(helper)) {
+      return helper;
+    }
+  }
+  return process.execPath;
+}
+
+// yt-dlp needs a JavaScript runtime for YouTube and only finds Deno on the PATH,
+// which an app opened from the Finder or Start menu does not have. Electron can
+// stand in as Node, so nothing extra is bundled.
+setYtDlpJsRuntime({
+  name: "node",
+  path: nodeCapableBinary(),
+  env: { ELECTRON_RUN_AS_NODE: "1" }
+});
 
 // The trim editor plays downloads that are still in the temp folder through this scheme.
 // It must be registered before the app is ready; stream support lets media elements seek.

@@ -64,7 +64,7 @@ export function App(): JSX.Element {
     async (link: string, mode: QualityMode = format, trimClip: boolean = trim) => {
       const trimmed = link.trim();
       if (!looksLikeUrl(trimmed)) {
-        showToast("That doesn't look like a link. Copy the address from YouTube and paste it here.");
+        showToast("That doesn't look like a link. Copy the address from YouTube or SoundCloud and paste it here.");
         return;
       }
       const job = await startDownload(trimmed, mode, trimClip);
@@ -176,6 +176,25 @@ export function App(): JSX.Element {
     [showToast]
   );
 
+  const cancelJob = useCallback((job: ExtractionJobRecord) => {
+    void bridge?.cancelJob(job.jobId);
+  }, []);
+
+  const retryJob = useCallback(
+    (job: ExtractionJobRecord) => void submit(job.request.url, job.request.qualityMode, Boolean(job.request.trim)),
+    [submit]
+  );
+
+  const revealJob = useCallback((job: ExtractionJobRecord) => void reveal(job), [reveal]);
+
+  const outputRoot = settings?.outputRoot;
+  const openFolder = useCallback(() => {
+    if (outputRoot) {
+      void bridge?.openFolder(outputRoot);
+    }
+  }, [outputRoot]);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+
   if (!bridge) {
     return (
       <main className="fatal">
@@ -205,8 +224,8 @@ export function App(): JSX.Element {
         onViewChange={setView}
         settings={settings}
         preflight={preflight}
-        onOpenFolder={() => settings && void bridge.openFolder(settings.outputRoot)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenFolder={openFolder}
+        onOpenSettings={openSettings}
       />
 
       <div className="main">
@@ -240,10 +259,10 @@ export function App(): JSX.Element {
             onApplyMetadata={applyMetadata}
             loadTrimSource={loadTrimSource}
             onApplyTrim={applyTrim}
-            onCancel={(job) => void bridge.cancelJob(job.jobId)}
-            onRetry={(job) => void submit(job.request.url, job.request.qualityMode, Boolean(job.request.trim))}
+            onCancel={cancelJob}
+            onRetry={retryJob}
             onRemove={ripper.removeJob}
-            onReveal={(job) => void reveal(job)}
+            onReveal={revealJob}
             onMessage={showToast}
           />
         </div>
