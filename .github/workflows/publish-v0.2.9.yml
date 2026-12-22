@@ -1,0 +1,45 @@
+name: Publish v0.2.9 (temporary)
+
+# Publishes installers that were already built from the v0.2.9 tag:
+# Windows and Intel Mac by the Release run, Apple Silicon by the rehearsal run.
+on:
+  push:
+    branches: [claude/release-mac-tmp]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 51156939890
+          github-token: ${{ github.token }}
+          pattern: installers-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          run-id: 51170557928
+          github-token: ${{ github.token }}
+          name: arm64-macos-15-intel
+          path: dist
+      - name: Check that exactly the expected installers are here
+        run: |
+          set -euo pipefail
+          ls -l dist
+          printf '%s\n' Liner-0.2.9-mac-arm64.dmg Liner-0.2.9-mac-arm64.zip Liner-0.2.9-mac-x64.dmg Liner-0.2.9-mac-x64.zip Liner-0.2.9-win-x64.exe | sort > expected
+          ls dist | sort | diff expected -
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v0.2.9
+          name: v0.2.9
+          generate_release_notes: true
+          files: dist/*
