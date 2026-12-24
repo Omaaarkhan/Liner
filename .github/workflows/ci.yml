@@ -5,8 +5,17 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+# A newer push to the same pull request makes the older run pointless.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -23,3 +32,6 @@ jobs:
       - run: npm run build -w packages/core
       - run: npm run lint
       - run: npm test
+      # The installers are only built for a release, so make sure here that the app itself builds.
+      - run: npm run build:main -w apps/desktop
+      - run: npm run build:renderer -w apps/desktop
