@@ -105,6 +105,8 @@ export interface YouTubeVideoInfo {
   /** Song details the site itself published, when it has them (SoundCloud, YouTube Music). */
   track?: string;
   artist?: string;
+  /** Each credited artist on its own, when the site lists them separately. */
+  artists?: string[];
   album?: string;
   releaseYear?: number;
   genre?: string;
@@ -162,7 +164,10 @@ export interface Settings {
 
 export interface ResolveCandidatesInput {
   title: string;
+  /** The artist to search for. For a list such as "A, B", the first name is tried as well. */
   artistHint?: string;
+  /** Names a match may be credited to, compared when scoring. Defaults to artistHint. */
+  artistCredits?: string[];
   albumHint?: string;
   description?: string;
 }
@@ -177,6 +182,8 @@ export interface ResolveCandidatesOutput {
 export interface ChooseMetadataInput {
   jobId: string;
   candidate: MetadataCandidate;
+  /** When editing a finished file: leave the cover it already has alone. */
+  keepArtwork?: boolean;
 }
 
 export interface ApplyTrimInput {

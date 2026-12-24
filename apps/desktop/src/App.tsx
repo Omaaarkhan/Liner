@@ -5,7 +5,9 @@ import { JobList } from "./components/JobList";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { Sidebar } from "./components/Sidebar";
 import { Toolbar } from "./components/Toolbar";
-import { inView, looksLikeUrl, needsReview, type ViewId } from "./lib/jobs";
+import { Drafts } from "./lib/drafts";
+import { inView, needsReview, type ViewId } from "./lib/jobs";
+import { errorText, findLink } from "./lib/text";
 import { useRipper } from "./lib/useRipper";
 
 const bridge = window.audioRipper;
@@ -14,34 +16,53 @@ const isMac = platform === "darwin";
 const PASTE_SHORTCUT = isMac ? "⌘⇧V" : "Ctrl+Shift+V";
 const REVEAL_LABEL = isMac ? "Show in Finder" : platform === "win32" ? "Show in Explorer" : "Show in folder";
 
+/** Inputs that hold no text, where a paste means the window rather than the control. */
+const NON_TEXT_INPUTS = new Set(["radio", "checkbox", "range", "button", "file"]);
+
 function isTypingTarget(target: EventTarget | null): boolean {
-  return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement;
+  if (target instanceof HTMLInputElement) {
+    return !NON_TEXT_INPUTS.has(target.type);
+  }
+  return target instanceof HTMLTextAreaElement;
+}
+
+/** True for a dragged link or text; files have nothing to download. */
+function carriesLink(event: DragEvent): boolean {
+  const { types } = event.dataTransfer;
+  return !types.includes("Files") && (types.includes("text/uri-list") || types.includes("text/plain"));
+}
+
+interface SubmitOptions {
+  format?: QualityMode;
+  trim?: boolean;
+  /** True when the link comes from the toolbar, which is emptied once the download starts. */
+  fromToolbar?: boolean;
 }
 
 export function App(): JSX.Element {
   const ripper = useRipper(bridge);
-  const { jobs, settings, preflight, toast, showToast, dismissToast, startDownload, changeSettings } = ripper;
+  const { jobs, settings, preflight, toast, showToast, dismissToast, startDownload, changeSettings, replaceJob, refreshPreflight } = ripper;
   const [view, setView] = useState<ViewId>("all");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [url, setUrl] = useState("");
-  const [format, setFormat] = useState<QualityMode>("source_fidelity");
   const [trim, setTrim] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** True from choosing Paste Link and Download until the download starts. */
+  const [pasteRequested, setPasteRequested] = useState(false);
   const [dragging, setDragging] = useState(false);
   const urlInput = useRef<HTMLInputElement>(null);
+  /** Dragging something from the app itself must not offer to download it. */
+  const draggingFromApp = useRef(false);
+  const drafts = useRef(new Drafts()).current;
+  const format = settings?.qualityMode ?? "source_fidelity";
 
   useEffect(() => {
-    document.documentElement.dataset.platform = platform;
-  }, []);
-
-  // The format picker starts at the saved default.
-  const formatInitialized = useRef(false);
-  useEffect(() => {
-    if (settings && !formatInitialized.current) {
-      formatInitialized.current = true;
-      setFormat(settings.qualityMode);
+    const { dataset } = document.documentElement;
+    dataset.platform = platform;
+    if (bridge?.solidSidebar) {
+      dataset.solidSidebar = "";
     }
-  }, [settings]);
+  }, []);
 
   const visible = useMemo(() => jobs.filter((job) => inView(job, view)), [jobs, view]);
   const selected = useMemo(
@@ -53,6 +74,15 @@ export function App(): JSX.Element {
     [visible, selectedId]
   );
 
+  // Hold on to the job on screen. Otherwise another download reaching review would
+  // take over the panel while someone is typing in it.
+  const shownId = selected?.jobId;
+  useEffect(() => {
+    if (shownId && shownId !== selectedId) {
+      setSelectedId(shownId);
+    }
+  }, [shownId, selectedId]);
+
   // If the failed view empties, go back to all downloads.
   useEffect(() => {
     if (view === "failed" && !jobs.some((job) => inView(job, "failed"))) {
@@ -61,29 +91,43 @@ export function App(): JSX.Element {
   }, [jobs, view]);
 
   const submit = useCallback(
-    async (link: string, mode: QualityMode = format, trimClip: boolean = trim) => {
-      const trimmed = link.trim();
-      if (!looksLikeUrl(trimmed)) {
+    async (text: string, options: SubmitOptions = {}): Promise<boolean> => {
+      const link = findLink(text);
+      if (!link) {
         showToast("That doesn't look like a link. Copy the address from YouTube or SoundCloud and paste it here.");
-        return;
+        return false;
       }
-      const job = await startDownload(trimmed, mode, trimClip);
-      if (job) {
-        setUrl("");
+
+      const mode = options.format ?? format;
+      const running = jobs.find((job) => job.request.url === link && job.request.qualityMode === mode && (inView(job, "active") || needsReview(job)));
+      if (running) {
+        showToast(needsReview(running) ? "That link is already waiting for you." : "That link is already downloading.");
+        setView("all");
+        setSelectedId(running.jobId);
+        return false;
+      }
+
+      const job = await startDownload(link, mode, options.trim ?? trim);
+      if (!job) {
+        return false;
+      }
+      if (options.fromToolbar) {
+        // Leave anything typed while the download was starting.
+        setUrl((current) => (current === text ? "" : current));
+      }
+      if (selected && needsReview(selected)) {
+        // Someone reviewing or trimming stays where they are.
+        showToast("Download started. It's in the list.");
+      } else {
         setView((current) => (current === "all" || current === "active" ? current : "all"));
         setSelectedId(job.jobId);
       }
+      return true;
     },
-    [format, trim, showToast, startDownload]
+    [format, trim, jobs, selected, showToast, startDownload]
   );
 
-  const changeFormat = useCallback(
-    (mode: QualityMode) => {
-      setFormat(mode);
-      changeSettings({ qualityMode: mode });
-    },
-    [changeSettings]
-  );
+  const changeFormat = useCallback((mode: QualityMode) => changeSettings({ qualityMode: mode }), [changeSettings]);
 
   // Paste a link anywhere in the window to fill the link field.
   useEffect(() => {
@@ -91,10 +135,10 @@ export function App(): JSX.Element {
       if (isTypingTarget(event.target) || settingsOpen) {
         return;
       }
-      const text = event.clipboardData?.getData("text/plain")?.trim() ?? "";
-      if (looksLikeUrl(text)) {
+      const link = findLink(event.clipboardData?.getData("text/plain") ?? "");
+      if (link) {
         event.preventDefault();
-        setUrl(text);
+        setUrl(link);
         urlInput.current?.focus();
       }
     };
@@ -108,43 +152,68 @@ export function App(): JSX.Element {
       return undefined;
     }
     const offSettings = bridge.onOpenSettings(() => setSettingsOpen(true));
-    const offPaste = bridge.onPasteAndRip(() => {
-      void bridge.readClipboard().then((text) => {
-        if (looksLikeUrl(text)) {
-          void submit(text);
-        } else {
-          showToast("Your clipboard doesn't have a link in it.");
-        }
-      });
-    });
+    const offPaste = bridge.onPasteAndRip(() => setPasteRequested(true));
     return () => {
       offSettings();
       offPaste();
     };
-  }, [submit, showToast]);
+  }, []);
+
+  // The menu command can open the window, so wait until the settings a download needs have loaded.
+  const isReady = settings !== null;
+  useEffect(() => {
+    if (!bridge || !pasteRequested || !isReady) {
+      return;
+    }
+    setPasteRequested(false);
+    void bridge.readClipboard().then((text) => {
+      if (findLink(text)) {
+        void submit(text);
+      } else {
+        showToast("Your clipboard doesn't have a link in it.");
+      }
+    });
+  }, [pasteRequested, isReady, submit, showToast]);
+
+  const onDragOver = (event: DragEvent): void => {
+    event.preventDefault();
+    const accepts = !draggingFromApp.current && !settingsOpen && carriesLink(event);
+    event.dataTransfer.dropEffect = accepts ? "copy" : "none";
+    setDragging(accepts);
+  };
+
+  const onDragLeave = (event: DragEvent): void => {
+    // Moving between parts of the window also counts as leaving one of them.
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setDragging(false);
+    }
+  };
 
   const onDrop = (event: DragEvent): void => {
     event.preventDefault();
     setDragging(false);
-    const text = (event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain")).split("\n")[0]?.trim() ?? "";
-    if (looksLikeUrl(text)) {
-      void submit(text);
-    }
+    void submit(event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain"));
   };
 
+  /** Saves the chosen tags. Returns false when that failed, so the form can stay open. */
   const applyMetadata = useCallback(
-    async (job: ExtractionJobRecord, candidate: MetadataCandidate) => {
+    async (job: ExtractionJobRecord, candidate: MetadataCandidate, keepArtwork: boolean): Promise<boolean> => {
       if (!bridge) {
-        return;
+        return false;
       }
       try {
-        await bridge.chooseMetadata({ jobId: job.jobId, candidate });
-        showToast(job.status === "completed" ? "Tags updated." : "Saved to your library.");
+        const saved = await bridge.chooseMetadata({ jobId: job.jobId, candidate, keepArtwork });
+        drafts.forget(job.jobId);
+        if (saved.status === "completed") {
+          showToast(job.status === "completed" ? "Tags updated." : "Saved to your library.");
+        }
+        return true;
       } catch (error) {
-        showToast(error instanceof Error ? error.message : "The tags could not be saved.");
+        showToast(errorText(error, "The tags could not be saved."));
+        return false;
       }
     },
-    [showToast]
+    [drafts, showToast]
   );
 
   const loadTrimSource = useCallback((jobId: string) => bridge!.trimSource(jobId), []);
@@ -156,11 +225,12 @@ export function App(): JSX.Element {
       }
       try {
         await bridge.applyTrim({ jobId: job.jobId, range });
+        drafts.forget(job.jobId);
       } catch (error) {
-        showToast(error instanceof Error ? error.message : "The clip could not be saved.");
+        showToast(errorText(error, "The clip could not be saved."));
       }
     },
-    [showToast]
+    [drafts, showToast]
   );
 
   const reveal = useCallback(
@@ -176,23 +246,52 @@ export function App(): JSX.Element {
     [showToast]
   );
 
-  const cancelJob = useCallback((job: ExtractionJobRecord) => {
-    void bridge?.cancelJob(job.jobId);
-  }, []);
+  const cancelJob = useCallback(
+    (job: ExtractionJobRecord) => {
+      drafts.forget(job.jobId);
+      void bridge?.cancelJob(job.jobId).catch((error: unknown) => showToast(errorText(error, "That could not be cancelled.")));
+    },
+    [drafts, showToast]
+  );
 
   const retryJob = useCallback(
-    (job: ExtractionJobRecord) => void submit(job.request.url, job.request.qualityMode, Boolean(job.request.trim)),
-    [submit]
+    async (job: ExtractionJobRecord) => {
+      const started = await submit(job.request.url, { format: job.request.qualityMode, trim: Boolean(job.request.trim) });
+      if (started) {
+        await replaceJob(job.jobId);
+      }
+    },
+    [submit, replaceJob]
+  );
+
+  /** Removes a job and moves the selection to its neighbour, so several can go in a row. */
+  const { removeJob } = ripper;
+  const removeAndSelectNext = useCallback(
+    (job: ExtractionJobRecord) => {
+      const index = visible.findIndex((item) => item.jobId === job.jobId);
+      const neighbour = visible[index + 1] ?? visible[index - 1];
+      if (job.jobId === shownId && neighbour) {
+        setSelectedId(neighbour.jobId);
+      }
+      removeJob(job);
+    },
+    [removeJob, shownId, visible]
   );
 
   const revealJob = useCallback((job: ExtractionJobRecord) => void reveal(job), [reveal]);
 
   const outputRoot = settings?.outputRoot;
   const openFolder = useCallback(() => {
-    if (outputRoot) {
-      void bridge?.openFolder(outputRoot);
+    if (!outputRoot) {
+      return;
     }
-  }, [outputRoot]);
+    void bridge?.openFolder(outputRoot).then((result) => {
+      if (!result.ok) {
+        showToast(result.message ?? "That folder can't be opened.");
+      }
+    });
+  }, [outputRoot, showToast]);
+  const openReleases = useCallback(() => void bridge?.openReleases(), []);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
 
   if (!bridge) {
@@ -207,28 +306,30 @@ export function App(): JSX.Element {
   return (
     <div
       className={`app${dragging ? " is-dragging" : ""}`}
-      onDragOver={(event) => {
-        event.preventDefault();
-        setDragging(true);
+      onDragStart={() => {
+        draggingFromApp.current = true;
       }}
-      onDragLeave={(event) => {
-        if (event.currentTarget === event.target) {
-          setDragging(false);
-        }
+      onDragEnd={() => {
+        draggingFromApp.current = false;
       }}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
       <Sidebar
+        inert={settingsOpen}
         jobs={jobs}
         view={view}
         onViewChange={setView}
         settings={settings}
         preflight={preflight}
+        newerVersion={ripper.newerVersion}
+        onOpenReleases={openReleases}
         onOpenFolder={openFolder}
         onOpenSettings={openSettings}
       />
 
-      <div className="main">
+      <div className="main" inert={settingsOpen}>
         <div className="titlebar" onDoubleClick={(event) => event.target === event.currentTarget && void bridge.toggleWindowMaximize()}>
           <Toolbar
             ref={urlInput}
@@ -238,7 +339,7 @@ export function App(): JSX.Element {
             onFormatChange={changeFormat}
             trim={trim}
             onTrimChange={setTrim}
-            onSubmit={() => void submit(url)}
+            onSubmit={() => void submit(url, { fromToolbar: true })}
             pasteShortcut={isMac ? "⌘V" : "Ctrl+V"}
           />
         </div>
@@ -248,12 +349,13 @@ export function App(): JSX.Element {
             jobs={visible}
             selectedId={selected?.jobId ?? null}
             onSelect={setSelectedId}
-            onRemove={ripper.removeJob}
+            onRemove={removeAndSelectNext}
             onClearFinished={ripper.clearFinished}
             pasteShortcut={PASTE_SHORTCUT}
           />
           <Inspector
             job={selected}
+            drafts={drafts}
             threshold={settings?.metadataAutoSelectThreshold ?? 0.86}
             revealLabel={REVEAL_LABEL}
             onApplyMetadata={applyMetadata}
@@ -261,7 +363,7 @@ export function App(): JSX.Element {
             onApplyTrim={applyTrim}
             onCancel={cancelJob}
             onRetry={retryJob}
-            onRemove={ripper.removeJob}
+            onRemove={removeAndSelectNext}
             onReveal={revealJob}
             onMessage={showToast}
           />
@@ -291,7 +393,9 @@ export function App(): JSX.Element {
           settings={settings}
           preflight={preflight}
           onChange={changeSettings}
-          onPreflight={ripper.setPreflight}
+          onRefreshPreflight={refreshPreflight}
+          newerVersion={ripper.newerVersion}
+          onOpenReleases={openReleases}
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}

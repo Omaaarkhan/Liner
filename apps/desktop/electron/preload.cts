@@ -18,7 +18,17 @@ function onChannel(channel: string, callback: () => void): () => void {
 
 const api = {
   platform: process.platform,
+  /** True where the window has no see-through material for the sidebar. */
+  solidSidebar: process.argv.includes("--solid-sidebar"),
   appInfo: () => ipcRenderer.invoke("app:info"),
+  openReleases: () => ipcRenderer.invoke("app:openReleases"),
+  onUpdateAvailable: (callback: (version: string) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, version: string): void => callback(version);
+    ipcRenderer.on("app:update-available", listener);
+    return () => {
+      ipcRenderer.removeListener("app:update-available", listener);
+    };
+  },
   readClipboard: () => ipcRenderer.invoke("system:readClipboard"),
   preflight: (force?: boolean) => ipcRenderer.invoke("system:preflight", force),
   updateYtDlp: () => ipcRenderer.invoke("system:updateYtDlp"),
@@ -31,7 +41,7 @@ const api = {
   deleteJob: (jobId: string) => ipcRenderer.invoke("job:delete", jobId),
   trimSource: (jobId: string) => ipcRenderer.invoke("job:trimSource", jobId),
   applyTrim: (payload: ApplyTrimInput) => ipcRenderer.invoke("job:applyTrim", payload),
-  clearFinished: () => ipcRenderer.invoke("job:clearFinished"),
+  clearFinished: (jobIds: string[]) => ipcRenderer.invoke("job:clearFinished", jobIds),
   clearHistory: () => ipcRenderer.invoke("job:clearHistory"),
   resolveCandidates: (payload: ResolveCandidatesInput) => ipcRenderer.invoke("metadata:resolveCandidates", payload),
   chooseMetadata: (payload: ChooseMetadataInput) => ipcRenderer.invoke("metadata:chooseCandidate", payload),
@@ -48,9 +58,9 @@ const api = {
     ipcRenderer.on("job:event", listener);
     await ipcRenderer.invoke("job:subscribeStatus");
 
-    return async (): Promise<void> => {
+    // The main process keeps sending until the window is gone, which costs nothing.
+    return (): void => {
       ipcRenderer.removeListener("job:event", listener);
-      await ipcRenderer.invoke("job:unsubscribeStatus");
     };
   }
 };

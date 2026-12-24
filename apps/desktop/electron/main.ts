@@ -1,8 +1,9 @@
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createReadStream, existsSync } from "node:fs";
 import { Readable } from "node:stream";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import {
   app,
   BrowserWindow,
@@ -11,20 +12,13 @@ import {
   ipcMain,
   Menu,
   nativeTheme,
+  powerMonitor,
   protocol,
   type BrowserWindowConstructorOptions,
-  type MenuItemConstructorOptions,
-  type WebContents
+  type MenuItemConstructorOptions
 } from "electron/main";
 import { shell } from "electron/common";
-import {
-  checkForYtDlpUpdate,
-  compareYtDlpVersions,
-  DownloadOrchestrator,
-  readInstalledYtDlp,
-  setYtDlpJsRuntime,
-  ytDlpAssetName
-} from "@audio-ripper/core";
+import { DownloadOrchestrator, removeLeftoverTempDirs, setYtDlpJsRuntime, ytDlpAssetName } from "@audio-ripper/core";
 import type {
   ApplyTrimInput,
   ChooseMetadataInput,
@@ -32,9 +26,11 @@ import type {
   JobEvent,
   ResolveCandidatesInput,
   Settings,
-  ThemePreference,
-  ToolUpdateStatus
+  ThemePreference
 } from "@audio-ripper/shared";
+import { findNewerRelease, RELEASES_PAGE_URL } from "./app-update.js";
+import { loadWindowState, rememberWindowState } from "./window-state.js";
+import { YtDlpTool } from "./ytdlp-tool.js";
 
 // The app is called Liner, but its data folder keeps the original package name so
 // existing settings and history carry over (~/Library/Application Support/@audio-ripper/desktop).
@@ -47,7 +43,11 @@ const platformArch = `${process.platform}-${process.arch}`;
 const isMac = process.platform === "darwin";
 const isWindows = process.platform === "win32";
 const ISSUES_URL = "https://github.com/Omaaarkhan/Liner/issues";
-const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** How often to see whether a daily check is due. The app can stay open for weeks. */
+const UPDATE_POLL_MS = 60 * 60 * 1000;
+const APP_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** Mica, which shows through the sidebar, arrived in this build (Windows 11 22H2). */
+const hasMica = isWindows && Number(os.release().split(".")[2]) >= 22621;
 
 function bundledBinRoot(): string {
   return app.isPackaged
@@ -70,6 +70,7 @@ function configureBundledBinaries(): void {
   }
 }
 
+const usesOwnYtDlp = Boolean(process.env.YAR_YTDLP_PATH);
 configureBundledBinaries();
 
 /**
@@ -104,15 +105,18 @@ protocol.registerSchemesAsPrivileged([
   { scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } }
 ]);
 
-const toolsDir = path.join(app.getPath("userData"), "tools", "yt-dlp");
-let mainWindow: BrowserWindow | null = null;
-const subscriptions = new Map<number, (event: JobEvent) => void>();
-
 const orchestrator = new DownloadOrchestrator({
   appDataDir: app.getPath("userData")
 });
+const ytDlp = new YtDlpTool(orchestrator, path.join(app.getPath("userData"), "tools", "yt-dlp"), usesOwnYtDlp);
 
-interface RevealResult {
+let mainWindow: BrowserWindow | null = null;
+/** Windows (by webContents id) that receive job events. */
+const subscribers = new Set<number>();
+/** A menu command chosen while there was no window to receive it. */
+let pendingCommand: string | undefined;
+
+interface ActionResult {
   ok: boolean;
   message?: string;
 }
@@ -121,7 +125,7 @@ function getRendererEntryPath(): string {
   return path.join(__dirname, "..", "dist-renderer", "index.html");
 }
 
-async function revealItem(targetPath: string): Promise<RevealResult> {
+async function revealItem(targetPath: string): Promise<ActionResult> {
   const normalized = targetPath?.trim();
   if (!normalized) {
     return { ok: false, message: "This download has no file yet." };
@@ -141,6 +145,29 @@ async function revealItem(targetPath: string): Promise<RevealResult> {
       return { ok: false, message: "The file and its folder no longer exist." };
     }
   }
+}
+
+/** Opens the folder downloads go to, making it first if nothing was saved yet. */
+async function openFolder(folder: string): Promise<ActionResult> {
+  try {
+    await mkdir(folder, { recursive: true });
+  } catch {
+    return { ok: false, message: "That folder can't be opened. If it's on an external drive, check that it's connected." };
+  }
+  const error = await shell.openPath(folder);
+  return error ? { ok: false, message: error } : { ok: true };
+}
+
+async function openDownloadFolder(): Promise<void> {
+  const result = await openFolder(orchestrator.getSettings().outputRoot);
+  if (!result.ok) {
+    await showMessage({ type: "warning", message: "The download folder can't be opened", detail: result.message });
+  }
+}
+
+/** Shows a dialog on the window, or on its own when the window is closed. */
+function showMessage(options: Electron.MessageBoxOptions): Promise<Electron.MessageBoxReturnValue> {
+  return mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
 }
 
 // ---------- Trim preview media ----------
@@ -195,57 +222,52 @@ async function serveTrimMedia(request: Request): Promise<Response> {
   });
 }
 
-// ---------- yt-dlp updates ----------
+// ---------- Updates ----------
 
-function currentYtDlpVersion(): Promise<string | undefined> {
-  return orchestrator.getPreflight().then((report) => {
-    const version = report.binaries.find((item) => item.name === "yt-dlp")?.version;
-    return version?.replace(/^bundled:\s*/, "").trim();
-  });
-}
+/** The newest Liner version, when it is newer than this one. */
+let newerVersion: string | undefined;
+let lastAppCheck = 0;
 
-/** Uses a yt-dlp downloaded by an earlier update when it is newer than the bundled one. */
-async function preferUpdatedYtDlp(): Promise<void> {
-  if (process.env.YAR_YTDLP_USER_OVERRIDE) {
-    return;
-  }
-  const installed = await readInstalledYtDlp(toolsDir);
-  if (!installed) {
-    return;
-  }
-  const bundled = await currentYtDlpVersion();
-  if (!bundled || compareYtDlpVersions(installed.version, bundled) > 0) {
-    process.env.YAR_YTDLP_PATH = installed.executable;
-    await orchestrator.getPreflight(true);
+async function checkForAppUpdate(): Promise<void> {
+  newerVersion = await findNewerRelease();
+  lastAppCheck = Date.now();
+  if (newerVersion) {
+    mainWindow?.webContents.send("app:update-available", newerVersion);
   }
 }
 
-async function updateYtDlp(): Promise<ToolUpdateStatus> {
+/** Runs the daily checks that are due. Being offline is fine: the next round tries again. */
+async function runDueChecks(): Promise<void> {
+  await ytDlp.updateIfStale().catch((error: unknown) => console.error("yt-dlp update check failed", error));
+  // A development build has no meaningful version to compare.
+  if (app.isPackaged && Date.now() - lastAppCheck >= APP_UPDATE_INTERVAL_MS) {
+    await checkForAppUpdate().catch(() => undefined);
+  }
+}
+
+/** "Check for Updates…" in the menu, which always answers. */
+async function checkForAppUpdateNow(): Promise<void> {
   try {
-    const result = await checkForYtDlpUpdate({ toolsDir, currentVersion: await currentYtDlpVersion() });
-    await mkdir(toolsDir, { recursive: true });
-    await writeFile(path.join(toolsDir, "last-check"), String(Date.now()), "utf8");
-    if (result.updated && result.executable) {
-      process.env.YAR_YTDLP_PATH = result.executable;
-      await orchestrator.getPreflight(true);
-    }
-    const { executable: _executable, ...status } = result;
-    return status;
-  } catch (error) {
-    return { updated: false, message: error instanceof Error ? error.message : "Update failed." };
-  }
-}
-
-async function updateYtDlpIfStale(): Promise<void> {
-  try {
-    const last = Number(await readFile(path.join(toolsDir, "last-check"), "utf8"));
-    if (Date.now() - last < UPDATE_CHECK_INTERVAL_MS) {
-      return;
-    }
+    await checkForAppUpdate();
   } catch {
-    // Never checked before.
+    await showMessage({ type: "warning", message: "Couldn't check for updates", detail: "GitHub couldn't be reached. Check your internet connection and try again." });
+    return;
   }
-  await updateYtDlp();
+  if (!newerVersion) {
+    await showMessage({ type: "info", message: "You're up to date", detail: `Liner ${app.getVersion()} is the newest version.` });
+    return;
+  }
+  const { response } = await showMessage({
+    type: "info",
+    message: `Liner ${newerVersion} is available`,
+    detail: `You have ${app.getVersion()}. Download the new version from GitHub and install it over this one. Your settings and history stay.`,
+    buttons: ["Open Download Page", "Later"],
+    defaultId: 0,
+    cancelId: 1
+  });
+  if (response === 0) {
+    await shell.openExternal(RELEASES_PAGE_URL);
+  }
 }
 
 // ---------- Window ----------
@@ -254,6 +276,11 @@ function overlayColors(): { color: string; symbolColor: string } {
   return nativeTheme.shouldUseDarkColors
     ? { color: "#00000000", symbolColor: "#e8e8ea" }
     : { color: "#00000000", symbolColor: "#1d1d1f" };
+}
+
+/** Behind the page while it loads, and behind the sidebar where the system has no see-through material. */
+function solidBackground(): string {
+  return nativeTheme.shouldUseDarkColors ? "#28282c" : "#f1f1f3";
 }
 
 function windowChrome(): BrowserWindowConstructorOptions {
@@ -270,16 +297,20 @@ function windowChrome(): BrowserWindowConstructorOptions {
     return {
       titleBarStyle: "hidden",
       titleBarOverlay: { ...overlayColors(), height: 52 },
-      backgroundMaterial: "mica"
+      ...(hasMica ? { backgroundMaterial: "mica" as const } : { backgroundColor: solidBackground() })
     };
   }
-  return {};
+  return { backgroundColor: solidBackground() };
 }
 
 async function createMainWindow(): Promise<void> {
-  mainWindow = new BrowserWindow({
-    width: 1180,
-    height: 760,
+  const state = await loadWindowState();
+  if (mainWindow) {
+    return;
+  }
+
+  const window = new BrowserWindow({
+    ...state.bounds,
     minWidth: 900,
     minHeight: 560,
     show: false,
@@ -288,17 +319,38 @@ async function createMainWindow(): Promise<void> {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // Tells the page whether the sidebar may be see-through.
+      additionalArguments: isMac || hasMica ? [] : ["--solid-sidebar"]
     }
   });
+  mainWindow = window;
 
-  mainWindow.once("ready-to-show", () => mainWindow?.show());
+  window.once("ready-to-show", () => {
+    if (state.maximized) {
+      window.maximize();
+    }
+    window.show();
+  });
+  rememberWindowState(window);
 
-  mainWindow.webContents.on("preload-error", (_event, preloadPath, error) => {
+  // On Windows and Linux closing the window quits the app, so ask before it is gone.
+  window.on("close", (event) => {
+    if (!isMac && !quitConfirmed && orchestrator.countUnfinished() > 0) {
+      event.preventDefault();
+      void askToQuit();
+    }
+  });
+  window.on("closed", () => {
+    mainWindow = null;
+  });
+
+  const contents = window.webContents;
+  contents.on("preload-error", (_event, preloadPath, error) => {
     console.error("Preload failed", { preloadPath, error: error?.message ?? String(error) });
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  contents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("https://")) {
       void shell.openExternal(url);
     }
@@ -306,34 +358,75 @@ async function createMainWindow(): Promise<void> {
   });
 
   // Links dropped on the window should become downloads, not navigate away.
-  mainWindow.webContents.on("will-navigate", (event) => event.preventDefault());
+  contents.on("will-navigate", (event) => event.preventDefault());
+
+  contents.on("context-menu", (_event, { isEditable, editFlags, selectionText }) => {
+    const items: MenuItemConstructorOptions[] = [];
+    if (isEditable) {
+      items.push(
+        { role: "cut", enabled: editFlags.canCut },
+        { role: "copy", enabled: editFlags.canCopy },
+        { role: "paste", enabled: editFlags.canPaste },
+        { type: "separator" },
+        { role: "selectAll", enabled: editFlags.canSelectAll }
+      );
+    } else if (selectionText.trim()) {
+      items.push({ role: "copy" });
+    }
+    if (items.length > 0) {
+      Menu.buildFromTemplate(items).popup({ window });
+    }
+  });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
-    await mainWindow.loadURL(devUrl);
+    await window.loadURL(devUrl);
   } else {
-    await mainWindow.loadFile(getRendererEntryPath());
+    await window.loadFile(getRendererEntryPath());
   }
+}
+
+/** Brings the window to the front, opening it again if it was closed. */
+function showMainWindow(): void {
+  if (!mainWindow) {
+    createMainWindow().catch((error: unknown) => console.error("The window could not be opened", error));
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 function applyTheme(theme: ThemePreference | undefined): void {
   nativeTheme.themeSource = theme ?? "system";
 }
 
-function sendToWindow(channel: string): void {
-  mainWindow?.webContents.send(channel);
+/** Passes a menu command to the page, waiting for the page to load if the window was closed. */
+function sendCommand(channel: string): void {
+  if (mainWindow && subscribers.has(mainWindow.webContents.id)) {
+    mainWindow.webContents.send(channel);
+  } else {
+    pendingCommand = channel;
+  }
+  showMainWindow();
 }
 
 function buildMenu(): void {
   const settingsItem: MenuItemConstructorOptions = {
     label: isMac ? "Settings…" : "Settings",
     accelerator: "CmdOrCtrl+,",
-    click: () => sendToWindow("app:open-settings")
+    click: () => sendCommand("app:open-settings")
+  };
+  const updateItem: MenuItemConstructorOptions = {
+    label: "Check for Updates…",
+    click: () => void checkForAppUpdateNow()
   };
   const openFolderItem: MenuItemConstructorOptions = {
     label: "Open Download Folder",
     accelerator: "CmdOrCtrl+Shift+O",
-    click: () => void shell.openPath(orchestrator.getSettings().outputRoot)
+    click: () => void openDownloadFolder()
   };
 
   const template: MenuItemConstructorOptions[] = [
@@ -342,6 +435,7 @@ function buildMenu(): void {
           label: app.name,
           submenu: [
             { role: "about" },
+            updateItem,
             { type: "separator" },
             settingsItem,
             { type: "separator" },
@@ -361,7 +455,7 @@ function buildMenu(): void {
         {
           label: "Paste Link and Download",
           accelerator: "CmdOrCtrl+Shift+V",
-          click: () => sendToWindow("app:paste-and-rip")
+          click: () => sendCommand("app:paste-and-rip")
         },
         openFolderItem,
         ...(isMac ? [] : [{ type: "separator" } as const, settingsItem, { type: "separator" } as const, { role: "quit" } as const])
@@ -384,7 +478,10 @@ function buildMenu(): void {
     { role: "windowMenu" },
     {
       role: "help",
-      submenu: [{ label: "Report an Issue", click: () => void shell.openExternal(ISSUES_URL) }]
+      submenu: [
+        ...(isMac ? [] : [updateItem]),
+        { label: "Report an Issue", click: () => void shell.openExternal(ISSUES_URL) }
+      ]
     }
   ];
 
@@ -395,13 +492,9 @@ function buildMenu(): void {
 
 function bindIpc(): void {
   ipcMain.handle("system:preflight", async (_event, force?: boolean) => orchestrator.getPreflight(Boolean(force)));
-  ipcMain.handle("system:updateYtDlp", async () => updateYtDlp());
+  ipcMain.handle("system:updateYtDlp", async () => ytDlp.update());
   ipcMain.handle("system:showItem", async (_event, targetPath: string) => revealItem(targetPath));
-  ipcMain.handle("system:openFolder", async (_event, folder: string) => {
-    await mkdir(folder, { recursive: true }).catch(() => undefined);
-    const error = await shell.openPath(folder);
-    return error ? { ok: false, message: error } : { ok: true };
-  });
+  ipcMain.handle("system:openFolder", async (_event, folder: string) => openFolder(folder));
   ipcMain.handle("system:chooseFolder", async (event, current?: string) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     const options = {
@@ -413,7 +506,8 @@ function bindIpc(): void {
     return result.canceled ? undefined : result.filePaths[0];
   });
   ipcMain.handle("system:readClipboard", async () => (await clipboard.readText()).trim());
-  ipcMain.handle("app:info", async () => ({ version: app.getVersion(), platform: process.platform }));
+  ipcMain.handle("app:info", async () => ({ version: app.getVersion(), platform: process.platform, newerVersion }));
+  ipcMain.handle("app:openReleases", async () => shell.openExternal(RELEASES_PAGE_URL));
 
   ipcMain.handle("job:create", async (_event, payload: CreateJobInput) => orchestrator.createJob(payload));
   ipcMain.handle("job:list", async () => orchestrator.listJobs());
@@ -424,8 +518,8 @@ function bindIpc(): void {
   });
   ipcMain.handle("job:trimSource", async (_event, jobId: string) => orchestrator.getTrimSource(jobId));
   ipcMain.handle("job:applyTrim", async (_event, payload: ApplyTrimInput) => orchestrator.applyTrim(payload));
-  ipcMain.handle("job:clearFinished", async () => {
-    await orchestrator.clearFinished();
+  ipcMain.handle("job:clearFinished", async (_event, jobIds: string[]) => {
+    await orchestrator.clearFinished(jobIds);
     return orchestrator.listJobs();
   });
   ipcMain.handle("job:clearHistory", async () => {
@@ -443,8 +537,9 @@ function bindIpc(): void {
   ipcMain.handle("settings:get", async () => orchestrator.getSettings());
   ipcMain.handle("settings:update", async (_event, payload: Settings) => {
     await orchestrator.updateSettings(payload);
-    applyTheme(payload.theme);
-    return orchestrator.getSettings();
+    const saved = orchestrator.getSettings();
+    applyTheme(saved.theme);
+    return saved;
   });
 
   ipcMain.handle("window:toggleMaximize", async (event) => {
@@ -460,100 +555,128 @@ function bindIpc(): void {
     return win.isMaximized();
   });
 
+  // The page subscribes once its listeners are in place, and again after a reload.
   ipcMain.handle("job:subscribeStatus", async (event) => {
-    const sender = event.sender;
-    const key = sender.id;
-    if (subscriptions.has(key)) {
-      return true;
+    const { sender } = event;
+    if (!subscribers.has(sender.id)) {
+      const senderId = sender.id;
+      const handler = (jobEvent: JobEvent): void => {
+        if (!sender.isDestroyed()) {
+          sender.send("job:event", jobEvent);
+        }
+      };
+      subscribers.add(senderId);
+      orchestrator.on("event", handler);
+      sender.once("destroyed", () => {
+        orchestrator.off("event", handler);
+        subscribers.delete(senderId);
+      });
     }
 
-    const handler = (jobEvent: JobEvent): void => {
-      if (!sender.isDestroyed()) {
-        sender.send("job:event", jobEvent);
-      }
-    };
-
-    subscriptions.set(key, handler);
-    orchestrator.on("event", handler);
-
-    sender.once("destroyed", () => {
-      const existing = subscriptions.get(key);
-      if (existing) {
-        orchestrator.off("event", existing);
-        subscriptions.delete(key);
-      }
-    });
-
-    return true;
-  });
-
-  ipcMain.handle("job:unsubscribeStatus", async (event) => {
-    const sender: WebContents = event.sender;
-    const handler = subscriptions.get(sender.id);
-    if (handler) {
-      orchestrator.off("event", handler);
-      subscriptions.delete(sender.id);
+    if (pendingCommand) {
+      sender.send(pendingCommand);
+      pendingCommand = undefined;
     }
     return true;
   });
 }
 
+// ---------- Quitting ----------
+
+let quitConfirmed = false;
+let askingToQuit = false;
+let shutDown = false;
+
+/** Quitting throws away downloads that aren't saved yet, so check first. */
+async function askToQuit(): Promise<void> {
+  if (askingToQuit) {
+    return;
+  }
+  askingToQuit = true;
+  const count = orchestrator.countUnfinished();
+  const { response } = await showMessage({
+    type: "question",
+    message: count === 1 ? "One download isn't finished" : `${count} downloads aren't finished`,
+    detail: "If you quit now they stop, including any that are waiting for you to review or trim. You can start them again from the list later.",
+    buttons: ["Quit", "Keep Liner Open"],
+    defaultId: 1,
+    cancelId: 1
+  });
+  askingToQuit = false;
+  if (response === 0) {
+    quitConfirmed = true;
+    app.quit();
+  }
+}
+
+function onBeforeQuit(event: Electron.Event): void {
+  const unfinished = orchestrator.countUnfinished();
+  if (unfinished > 0 && !quitConfirmed) {
+    event.preventDefault();
+    void askToQuit();
+    return;
+  }
+  // Holding up a quit also holds up the computer shutting down, so only do it when needed.
+  if (shutDown || (unfinished === 0 && !orchestrator.hasUnsavedChanges())) {
+    return;
+  }
+  event.preventDefault();
+  quitConfirmed = true;
+  mainWindow?.hide();
+  void orchestrator.shutdown().finally(() => {
+    shutDown = true;
+    app.quit();
+  });
+}
+
 // ---------- Lifecycle ----------
+
+async function start(): Promise<void> {
+  // Safe only here: this is the one running copy, and no download has started yet.
+  await Promise.all([orchestrator.initialize(), removeLeftoverTempDirs(os.tmpdir())]);
+  applyTheme(orchestrator.getSettings().theme);
+  protocol.handle(MEDIA_SCHEME, (request) => serveTrimMedia(request));
+  bindIpc();
+  // From here on a window works. Opening Liner again before that needs nothing: its window is on the way.
+  app.on("second-instance", showMainWindow);
+  buildMenu();
+  await createMainWindow();
+
+  nativeTheme.on("updated", () => {
+    if (isWindows) {
+      mainWindow?.setTitleBarOverlay({ ...overlayColors(), height: 52 });
+    }
+    if (!isMac && !hasMica) {
+      mainWindow?.setBackgroundColor(solidBackground());
+    }
+  });
+  app.on("activate", () => {
+    if (!mainWindow) {
+      showMainWindow();
+    }
+  });
+
+  await ytDlp.start().catch((error: unknown) => console.error("The updated yt-dlp could not be used", error));
+  await runDueChecks();
+  setInterval(() => void runDueChecks(), UPDATE_POLL_MS);
+  powerMonitor.on("resume", () => void runDueChecks());
+}
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  if (process.env.YAR_YTDLP_PATH && process.env.YAR_YTDLP_PATH !== bundledYtDlpPath()) {
-    process.env.YAR_YTDLP_USER_OVERRIDE = "1";
-  }
-
-  app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore();
-      }
-      mainWindow.focus();
-    }
-  });
-
-  app.whenReady().then(async () => {
-    await orchestrator.initialize();
-    applyTheme(orchestrator.getSettings().theme);
-    protocol.handle(MEDIA_SCHEME, (request) => serveTrimMedia(request));
-    bindIpc();
-    buildMenu();
-    await createMainWindow();
-
-    nativeTheme.on("updated", () => {
-      if (isWindows && mainWindow) {
-        mainWindow.setTitleBarOverlay({ ...overlayColors(), height: 52 });
-      }
-    });
-
-    void preferUpdatedYtDlp()
-      .then(() => updateYtDlpIfStale())
-      .catch((error: unknown) => console.error("yt-dlp update check failed", error));
-
-    app.on("activate", () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        void createMainWindow();
-      }
-    });
-  });
-
-  let flushed = false;
-  app.on("before-quit", (event) => {
-    if (flushed) {
-      return;
-    }
-    event.preventDefault();
-    flushed = true;
-    void orchestrator.flush().finally(() => app.quit());
-  });
-
+  app.on("before-quit", onBeforeQuit);
   app.on("window-all-closed", () => {
     if (!isMac) {
       app.quit();
     }
   });
+
+  app.whenReady()
+    .then(start)
+    .catch((error: unknown) => {
+      console.error("Liner could not start", error);
+      dialog.showErrorBox("Liner could not start", error instanceof Error ? error.message : String(error));
+      app.quit();
+    });
 }

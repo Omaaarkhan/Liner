@@ -1,101 +1,231 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import type { ExtractionJobRecord, MetadataCandidate, TrackMetadata } from "@audio-ripper/shared";
-import { fileName, sourceLabel } from "../lib/jobs";
+import type { ArtworkChoice, Drafts, TagDraft } from "../lib/drafts";
+import { sourceLabel } from "../lib/jobs";
+import { asFileName } from "../lib/text";
 import { ImageIcon } from "./Icons";
-
-type ArtworkChoice = "match" | "video" | "custom" | "none";
+import { handleRadioKeys } from "./SegmentedControl";
 
 interface ReviewFormProps {
   job: ExtractionJobRecord;
+  /** Where unsaved changes are kept while the form is closed. */
+  drafts: Drafts;
   threshold: number;
   mode: "review" | "edit";
-  onApply: (candidate: MetadataCandidate) => Promise<void>;
+  onApply: (candidate: MetadataCandidate, keepArtwork: boolean) => Promise<void>;
   onCancel: () => void;
   onMessage: (message: string) => void;
 }
 
-interface FieldDef {
-  key: keyof TrackMetadata;
-  label: string;
-  numeric?: boolean;
-}
+type TextKey = "title" | "artist" | "album" | "albumArtist" | "genre";
+type NumberKey = "trackNumber" | "year" | "discNumber";
+
+type FieldDef = { label: string } & ({ key: TextKey; digits?: undefined } | { key: NumberKey; digits: number });
 
 const MAIN_FIELDS: FieldDef[] = [
   { key: "title", label: "Title" },
   { key: "artist", label: "Artist" },
   { key: "album", label: "Album" },
-  { key: "trackNumber", label: "Track", numeric: true },
-  { key: "year", label: "Year", numeric: true }
+  { key: "trackNumber", label: "Track", digits: 3 },
+  { key: "year", label: "Year", digits: 4 }
 ];
 
 const MORE_FIELDS: FieldDef[] = [
   { key: "albumArtist", label: "Album artist" },
-  { key: "discNumber", label: "Disc", numeric: true },
+  { key: "discNumber", label: "Disc", digits: 2 },
   { key: "genre", label: "Genre" }
 ];
 
-function valueOf(meta: TrackMetadata | undefined, key: keyof TrackMetadata): string {
+const UNKNOWN_ARTIST = "Unknown Artist";
+const UNKNOWN_ALBUM = "Unknown Album";
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+/** How many matches show before "Show more". */
+const SHORT_LIST = 4;
+
+/** A field's text. The stand-in names for missing tags show as empty. */
+function textOf(meta: TrackMetadata | undefined, key: keyof TrackMetadata): string {
   const value = meta?.[key];
-  if (value === undefined || value === null || value === "Unknown Album") {
+  if (value === undefined || value === null || value === UNKNOWN_ALBUM || value === UNKNOWN_ARTIST) {
     return "";
   }
   return String(value);
 }
 
-function initialCandidateIndex(job: ExtractionJobRecord): number {
-  const candidates = job.metadataCandidates ?? [];
-  if (job.selectedMetadata) {
-    const index = candidates.findIndex(
-      (candidate) => candidate.metadata.title === job.selectedMetadata?.title && candidate.metadata.album === job.selectedMetadata?.album
-    );
-    if (index >= 0) {
-      return index;
-    }
+/** The tags exactly as they will be saved, which is also what the preview line shows. */
+function finalMetadata(fields: TrackMetadata): TrackMetadata {
+  return {
+    ...fields,
+    title: fields.title.trim(),
+    artist: fields.artist.trim() || UNKNOWN_ARTIST,
+    album: fields.album.trim() || UNKNOWN_ALBUM,
+    albumArtist: fields.albumArtist?.trim() || undefined,
+    genre: fields.genre?.trim() || undefined
+  };
+}
+
+/** Older history entries hold http addresses for covers, which the window refuses to load. */
+function httpsUrl(url: string | undefined): string | undefined {
+  return url?.replace(/^http:\/\//i, "https://");
+}
+
+function albumCoverOf(candidate: MetadataCandidate | undefined): string | undefined {
+  return candidate?.source === "musicbrainz" ? httpsUrl(candidate.coverArtUrl) : undefined;
+}
+
+function defaultArtwork(job: ExtractionJobRecord, candidate: MetadataCandidate | undefined): ArtworkChoice {
+  if (albumCoverOf(candidate)) {
+    return "match";
   }
-  return 0;
+  return job.videoInfo?.thumbnail ? "video" : "none";
+}
+
+/** The match a finished song was saved with, or -1 when its tags were typed by hand. */
+function savedCandidateIndex(job: ExtractionJobRecord): number {
+  const saved = job.selectedMetadata;
+  return (job.metadataCandidates ?? []).findIndex(({ metadata }) => {
+    if (saved?.mbid || metadata.mbid) {
+      return metadata.mbid === saved?.mbid;
+    }
+    return metadata.title === saved?.title && metadata.album === saved?.album;
+  });
+}
+
+function initialDraft(job: ExtractionJobRecord, mode: "review" | "edit"): TagDraft {
+  if (mode === "edit" && job.selectedMetadata) {
+    return { index: savedCandidateIndex(job), fields: { ...job.selectedMetadata }, artwork: "keep" };
+  }
+  const best = job.metadataCandidates?.[0];
+  const fields = best?.metadata ?? { title: job.videoInfo?.title ?? "", artist: "", album: "" };
+  return { index: 0, fields: { ...fields }, artwork: defaultArtwork(job, best) };
+}
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** A cover to choose. Shows a placeholder when there is no picture or it doesn't load. */
+function ArtOption({
+  label,
+  image,
+  placeholder,
+  checked,
+  opensPicker,
+  onChoose
+}: {
+  label: string;
+  image?: string;
+  placeholder?: string;
+  checked: boolean;
+  /** Choosing it opens a file dialog, so the arrow keys only move to it. */
+  opensPicker?: boolean;
+  onChoose: () => void;
+}) {
+  const [failedImage, setFailedImage] = useState<string | undefined>();
+  const showImage = image && image !== failedImage;
+  return (
+    <button type="button" role="radio" aria-checked={checked} tabIndex={checked ? 0 : -1} data-manual={opensPicker ? "" : undefined} className="art-option" onClick={onChoose}>
+      {showImage ? <img src={image} alt="" draggable={false} onError={() => setFailedImage(image)} /> : <span className="art-empty">{placeholder ?? <ImageIcon />}</span>}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/** Says how sure the chosen match is, and why the song is waiting. */
+function Confidence({ job, candidate, threshold }: { job: ExtractionJobRecord; candidate: MetadataCandidate; threshold: number }) {
+  const percent = Math.round(candidate.score * 100);
+  const limit = Math.round(threshold * 100);
+
+  if (candidate.source === "youtube") {
+    const lookupProblem = job.warnings.find((warning) => warning.code === "metadata_lookup_failed");
+    const hasMatches = job.metadataCandidates?.some((item) => item.source === "musicbrainz");
+    const reason = lookupProblem?.message ?? (hasMatches ? "These are the link's own details, not a match." : "MusicBrainz has no match for this song.");
+    return (
+      <div className="confidence">
+        <p>{reason} Check them before saving.</p>
+      </div>
+    );
+  }
+
+  let reason = "";
+  if (threshold >= 1) {
+    reason = "You asked to review every song.";
+  } else if (percent < limit) {
+    reason = `You asked to review anything under ${limit}%.`;
+  }
+  return (
+    <div className={`confidence${candidate.score >= threshold ? " is-good" : ""}`}>
+      <div className="meter" aria-hidden="true">
+        <i style={{ width: `${percent}%` }} />
+        <b style={{ left: `${limit}%` }} />
+      </div>
+      <p>
+        {percent}% match. {reason}
+      </p>
+    </div>
+  );
 }
 
 /**
  * The review step: compares what the link's title says with the chosen match,
  * lets the user edit the result, and picks the cover art.
  */
-export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage }: ReviewFormProps) {
+export function ReviewForm({ job, drafts, threshold, mode, onApply, onCancel, onMessage }: ReviewFormProps) {
   const candidates = job.metadataCandidates ?? [];
-  const [index, setIndex] = useState(() => initialCandidateIndex(job));
+  const [draft, setDraft] = useState<TagDraft>(() => drafts.tags.get(job.jobId) ?? initialDraft(job, mode));
+  const { index, fields, artwork, customArt } = draft;
   const candidate = candidates[index];
-  const [draft, setDraft] = useState<TrackMetadata>(() => ({ ...(job.selectedMetadata ?? candidate?.metadata ?? { title: "", artist: "", album: "" }) }));
-  const [artwork, setArtwork] = useState<ArtworkChoice>(candidate?.coverArtUrl ? "match" : job.videoInfo?.thumbnail ? "video" : "none");
-  const [customArt, setCustomArt] = useState<string | undefined>();
-  const [showMore, setShowMore] = useState(false);
+  // A wrong album artist files the song under the wrong name in most players, so show it when it differs.
+  const [showMore, setShowMore] = useState(() => Boolean(fields.albumArtist) && fields.albumArtist !== fields.artist);
+  const [showAllMatches, setShowAllMatches] = useState(false);
   const [saving, setSaving] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
-  const isFirstRender = useRef(true);
+  const isMounted = useRef(true);
 
-  // Picking another candidate resets the fields and artwork to that candidate.
   useEffect(() => {
-    if (isFirstRender.current) {
-      isFirstRender.current = false;
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
+
+  function change(patch: Partial<TagDraft>): void {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    drafts.tags.set(job.jobId, next);
+  }
+
+  /** Picking a match fills in its tags and cover. The user's own picture, or their choice of no cover, stays. */
+  function chooseCandidate(nextIndex: number): void {
+    const next = candidates[nextIndex];
+    if (!next) {
       return;
     }
-    if (!candidate) {
-      return;
-    }
-    setDraft({ ...candidate.metadata });
-    setArtwork(candidate.coverArtUrl && candidate.source === "musicbrainz" ? "match" : job.videoInfo?.thumbnail ? "video" : "none");
-  }, [index]);
-
-  const fromVideo = useMemo(() => candidates.find((item) => item.source === "youtube")?.metadata, [candidates]);
-  const best = candidates[0];
-  const score = candidate?.score ?? 0;
-
-  function update(field: FieldDef, value: string): void {
-    setDraft((current) => {
-      if (field.numeric) {
-        const numeric = value.trim() ? Number(value) : undefined;
-        return { ...current, [field.key]: Number.isFinite(numeric) ? numeric : undefined };
-      }
-      return { ...current, [field.key]: value };
+    const choseNoCover = artwork === "none" && defaultArtwork(job, candidate) !== "none";
+    const keepsCover = artwork === "custom" || choseNoCover;
+    change({
+      index: nextIndex,
+      fields: { ...next.metadata },
+      artwork: keepsCover ? artwork : defaultArtwork(job, next)
     });
+  }
+
+  function updateField(field: FieldDef, value: string): void {
+    if (field.digits !== undefined) {
+      // "3/12" means track 3 of 12.
+      const digits = (value.split("/")[0] ?? "").replace(/\D/g, "").slice(0, field.digits);
+      change({ fields: { ...fields, [field.key]: digits ? Number(digits) : undefined } });
+      return;
+    }
+    const next = { ...fields, [field.key]: value };
+    if (field.key === "artist" && (!fields.albumArtist || fields.albumArtist === fields.artist)) {
+      next.albumArtist = value;
+    }
+    change({ fields: next });
   }
 
   async function handleFile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
@@ -104,66 +234,104 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
     if (!file) {
       return;
     }
-    if (!file.type.startsWith("image/")) {
-      onMessage("Choose a JPEG or PNG image for the cover.");
+    if (!IMAGE_TYPES.includes(file.type)) {
+      onMessage("Choose a JPEG, PNG, WebP or GIF image for the cover.");
       return;
     }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error("read failed"));
-      reader.readAsDataURL(file);
-    }).catch(() => "");
-    if (!dataUrl) {
+    try {
+      change({ customArt: await readAsDataUrl(file), artwork: "custom" });
+    } catch {
       onMessage("That image could not be read.");
-      return;
     }
-    setCustomArt(dataUrl);
-    setArtwork("custom");
   }
 
-  async function apply(): Promise<void> {
-    if (!candidate) {
+  const albumCover = albumCoverOf(candidate);
+  const thumbnail = job.videoInfo?.thumbnail;
+  const metadata = finalMetadata(fields);
+  const canSave = !saving && metadata.title.length > 0;
+
+  async function save(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    if (!canSave) {
       return;
     }
+    const coverUrls: Partial<Record<ArtworkChoice, string>> = { match: albumCover, video: thumbnail };
+    // The cover row is hidden for jobs made with covers turned off, so those stay as they are.
+    const keepArtwork = mode === "edit" && (artwork === "keep" || !job.request.embedArtwork);
     setSaving(true);
     try {
-      await onApply({
-        ...candidate,
-        coverArtUrl: artwork === "match" ? candidate.coverArtUrl : artwork === "video" ? job.videoInfo?.thumbnail : undefined,
-        coverArtDataUrl: artwork === "custom" ? customArt : undefined,
-        metadata: {
-          ...draft,
-          title: draft.title || candidate.metadata.title,
-          artist: draft.artist || candidate.metadata.artist,
-          album: draft.album || candidate.metadata.album
-        }
-      });
+      await onApply(
+        {
+          source: candidate?.source ?? "youtube",
+          score: candidate?.score ?? 1,
+          releaseMbid: candidate?.releaseMbid,
+          coverArtUrl: coverUrls[artwork],
+          coverArtDataUrl: artwork === "custom" ? customArt : undefined,
+          metadata
+        },
+        keepArtwork
+      );
     } finally {
-      setSaving(false);
+      if (isMounted.current) {
+        setSaving(false);
+      }
     }
   }
 
-  const matchArt = candidate?.source === "musicbrainz" ? candidate.coverArtUrl : undefined;
-  const extension = job.request.qualityMode === "mp3_320_export" ? "mp3" : job.videoInfo?.selectedFormat.ext ?? "m4a";
-  const trackPrefix = draft.trackNumber ? `${String(draft.trackNumber).padStart(2, "0")} - ` : "";
-  const destination = `${draft.artist || "Unknown Artist"}/${draft.album || "Unknown Album"}/${trackPrefix}${draft.title || "Untitled"}.${extension}`;
+  const fromLink = candidates.find((item) => item.source === "youtube")?.metadata;
+  const savedExtension = /\.(\w+)$/.exec(job.outputPath ?? "")?.[1];
+  const extension = savedExtension ?? (job.request.qualityMode === "mp3_320_export" ? "mp3" : job.videoInfo?.selectedFormat.ext ?? "m4a");
+  const trackPrefix = metadata.trackNumber ? `${String(metadata.trackNumber).padStart(2, "0")} - ` : "";
+  const songFile = `${trackPrefix}${asFileName(metadata.title, "Untitled")}.${extension}`;
+  const destination = `${asFileName(metadata.artist, UNKNOWN_ARTIST)}/${asFileName(metadata.album, UNKNOWN_ALBUM)}/${songFile}`;
+
+  // The link's own details always show, since they are the way out when every match is wrong.
+  const shownMatches: number[] = [];
+  candidates.forEach((item, position) => {
+    if (showAllMatches || position < SHORT_LIST || position === index || item.source === "youtube") {
+      shownMatches.push(position);
+    }
+  });
+  const hiddenCount = candidates.length - shownMatches.length;
+
+  const renderMatch = (position: number) => {
+    const item = candidates[position];
+    if (!item) {
+      return null;
+    }
+    const isLink = item.source === "youtube";
+    const album = textOf(item.metadata, "album") || item.metadata.title;
+    const year = item.metadata.year ? ` (${item.metadata.year})` : "";
+    return (
+      <label key={position} className={`candidate${position === index ? " is-on" : ""}`}>
+        <input type="radio" name={`candidate-${job.jobId}`} checked={position === index} onChange={() => chooseCandidate(position)} />
+        <span className="candidate-text">
+          <span>{isLink ? "Use the title from the link" : `${album}${year}`}</span>
+          <small>
+            {sourceLabel(item, job.videoInfo?.site)}
+            {isLink ? "" : `, ${item.metadata.artist} – ${item.metadata.title}`}
+          </small>
+        </span>
+        {isLink ? null : <span className="candidate-score">{Math.round(item.score * 100)}%</span>}
+      </label>
+    );
+  };
 
   const renderRow = (field: FieldDef) => {
-    const before = valueOf(fromVideo, field.key);
-    const after = valueOf(draft, field.key);
-    const changed = before !== after;
+    const before = textOf(fromLink, field.key);
+    const after = textOf(fields, field.key);
     return (
-      <tr key={field.key} className={changed ? "is-changed" : undefined}>
+      <tr key={field.key} className={before !== after ? "is-changed" : undefined}>
         <th scope="row">{field.label}</th>
-        <td className="from-video">{before || <span className="none">none</span>}</td>
+        <td className="from-video" title={before}>{before || <span className="none">none</span>}</td>
         <td>
           <input
             id={`field-${field.key}`}
             aria-label={field.label}
             value={after}
-            inputMode={field.numeric ? "numeric" : undefined}
-            onChange={(event) => update(field, event.target.value)}
+            spellCheck={false}
+            inputMode={field.digits === undefined ? undefined : "numeric"}
+            onChange={(event) => updateField(field, event.target.value)}
           />
         </td>
       </tr>
@@ -171,35 +339,18 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
   };
 
   return (
-    <div className="review">
-      {mode === "review" && best ? (
-        <div className={`confidence${score >= threshold ? " is-good" : ""}`}>
-          <div className="meter" aria-hidden="true">
-            <i style={{ width: `${Math.round(score * 100)}%` }} />
-            <b style={{ left: `${Math.round(threshold * 100)}%` }} />
-          </div>
-          <p>
-            {Math.round(score * 100)}% match. You asked to review anything under {Math.round(threshold * 100)}%.
-          </p>
-        </div>
-      ) : null}
+    <form className="review" onSubmit={(event) => void save(event)}>
+      {mode === "review" && candidate ? <Confidence job={job} candidate={candidate} threshold={threshold} /> : null}
 
       {candidates.length > 1 ? (
         <fieldset className="candidates">
           <legend>Matches</legend>
-          {candidates.slice(0, 5).map((item, i) => (
-            <label key={`${item.source}-${item.metadata.mbid ?? i}`} className={`candidate${i === index ? " is-on" : ""}`}>
-              <input type="radio" name="candidate" checked={i === index} onChange={() => setIndex(i)} />
-              <span className="candidate-text">
-                <span>{item.source === "youtube" ? "Use the title from the link" : `${valueOf(item.metadata, "album") || item.metadata.title}${item.metadata.year ? ` (${item.metadata.year})` : ""}`}</span>
-                <small>
-                  {sourceLabel(item, job.videoInfo?.site)}
-                  {item.source === "musicbrainz" ? `, ${item.metadata.artist}` : ""}
-                </small>
-              </span>
-              <span className="candidate-score">{Math.round(item.score * 100)}%</span>
-            </label>
-          ))}
+          {shownMatches.map(renderMatch)}
+          {hiddenCount > 0 ? (
+            <button type="button" className="link-button" onClick={() => setShowAllMatches(true)}>
+              Show {hiddenCount} more
+            </button>
+          ) : null}
         </fieldset>
       ) : null}
 
@@ -223,50 +374,36 @@ export function ReviewForm({ job, threshold, mode, onApply, onCancel, onMessage 
       {job.request.embedArtwork ? (
         <div className="artwork">
           <span className="field-label">Cover</span>
-          <div className="artwork-options" role="radiogroup" aria-label="Cover art">
-            {matchArt ? (
-              <button type="button" role="radio" aria-checked={artwork === "match"} className="art-option" onClick={() => setArtwork("match")}>
-                <img src={matchArt} alt="" />
-                <span>Album cover</span>
-              </button>
-            ) : null}
-            {job.videoInfo?.thumbnail ? (
-              <button type="button" role="radio" aria-checked={artwork === "video"} className="art-option" onClick={() => setArtwork("video")}>
-                <img src={job.videoInfo.thumbnail} alt="" />
-                <span>Thumbnail</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              role="radio"
-              aria-checked={artwork === "custom"}
-              className="art-option"
-              onClick={() => (customArt ? setArtwork("custom") : fileInput.current?.click())}
-            >
-              {customArt ? <img src={customArt} alt="" /> : <span className="art-empty"><ImageIcon /></span>}
-              <span>{customArt ? "Your image" : "Choose…"}</span>
-            </button>
-            <button type="button" role="radio" aria-checked={artwork === "none"} className="art-option" onClick={() => setArtwork("none")}>
-              <span className="art-empty">None</span>
-              <span>No cover</span>
-            </button>
+          <div className="artwork-options" role="radiogroup" aria-label="Cover art" onKeyDown={handleRadioKeys}>
+            {mode === "edit" ? <ArtOption label="Current" placeholder="Keep" checked={artwork === "keep"} onChoose={() => change({ artwork: "keep" })} /> : null}
+            {albumCover ? <ArtOption label="Album cover" image={albumCover} checked={artwork === "match"} onChoose={() => change({ artwork: "match" })} /> : null}
+            {thumbnail ? <ArtOption label="Thumbnail" image={thumbnail} checked={artwork === "video"} onChoose={() => change({ artwork: "video" })} /> : null}
+            <ArtOption
+              label={customArt ? "Your image" : "Choose…"}
+              image={customArt}
+              checked={artwork === "custom"}
+              opensPicker
+              onChoose={() => (customArt && artwork !== "custom" ? change({ artwork: "custom" }) : fileInput.current?.click())}
+            />
+            <ArtOption label="No cover" placeholder="None" checked={artwork === "none"} onChoose={() => change({ artwork: "none" })} />
           </div>
-          <input ref={fileInput} className="visually-hidden" type="file" accept="image/png,image/jpeg" tabIndex={-1} onChange={(event) => void handleFile(event)} />
+          <input ref={fileInput} className="visually-hidden" type="file" accept={IMAGE_TYPES.join(",")} tabIndex={-1} aria-hidden="true" onChange={(event) => void handleFile(event)} />
         </div>
       ) : null}
 
-      <p className="destination" title={destination}>
-        Saves as {mode === "edit" && job.outputPath ? fileName(destination) : destination}
-      </p>
-
-      <div className="actions">
-        <button type="button" className="button" onClick={onCancel}>
-          {mode === "review" ? "Cancel download" : "Cancel"}
-        </button>
-        <button type="button" className="button primary" disabled={saving || !candidate} onClick={() => void apply()}>
-          {saving ? "Saving…" : mode === "review" ? "Save to library" : "Save tags"}
-        </button>
+      <div className="review-foot">
+        <p className="destination" title={destination}>
+          {metadata.title ? `Saves as ${mode === "edit" ? songFile : destination}` : "Give the song a title to save it."}
+        </p>
+        <div className="actions">
+          <button type="button" className="button" disabled={saving} onClick={onCancel}>
+            {mode === "review" ? "Cancel download" : "Cancel"}
+          </button>
+          <button type="submit" className="button primary" disabled={!canSave}>
+            {saving ? "Saving…" : mode === "review" ? "Save to library" : "Save tags"}
+          </button>
+        </div>
       </div>
-    </div>
+    </form>
   );
 }

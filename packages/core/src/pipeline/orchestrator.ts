@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rename, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -8,29 +8,29 @@ import type {
   ChooseMetadataInput,
   CreateJobInput,
   ExtractionJobRecord,
-  ExtractionWarning,
   JobEvent,
   JobProgress,
+  JobStatus,
   MetadataCandidate,
   PreflightReport,
   ResolveCandidatesInput,
   ResolveCandidatesOutput,
   Settings,
   ProbeAudioInfo,
-  TrackMetadata,
+  TrimRange,
   TrimSource,
   YouTubeVideoInfo
 } from "@audio-ripper/shared";
 import { HistoryStore } from "../services/history-store.js";
-import { moveIntoLibrary, moveVideoIntoLibrary } from "../services/library.js";
+import { carryCoverAlong, moveIntoLibrary, moveVideoIntoLibrary, placeCover, removeOldCover } from "../services/library.js";
 import { resolveCandidates, resolveCandidatesFromVideo } from "../services/metadata.js";
-import { DEFAULT_SETTINGS, SettingsStore } from "../services/settings-store.js";
-import { applyTags } from "../services/tagging.js";
+import { DEFAULT_SETTINGS, normalizeSettings, SettingsStore } from "../services/settings-store.js";
+import { applyTags, holdsCover, isCoverWarning } from "../services/tagging.js";
 import { runPreflight } from "../services/binaries.js";
 import { normalizeTrimRange, readPreviewUrl, readWaveform, trimMedia } from "../services/trim.js";
 import { analyzeVideo, downloadAudio, downloadVideoAsMp4, parseProgressLine } from "../services/youtube.js";
-import { ensureDir } from "../utils/fs.js";
-import { CommandExecutionError } from "../utils/process.js";
+import { describeError, describeReplaceError } from "../utils/errors.js";
+import { ensureWritableDir, fileExists, isSameFile, removeTempDir, TEMP_DIR_PREFIX } from "../utils/fs.js";
 
 interface PendingChoiceContext {
   tempDir: string;
@@ -42,11 +42,18 @@ interface PendingTrimContext {
   downloadedPath: string;
   infoJsonPath?: string;
   waveform?: Promise<TrimSource>;
+  /** Length measured from the file itself, once the waveform has been read. */
+  measuredDuration?: number;
+  /** Stops reading the waveform when the trim is answered or cancelled. */
+  reading: AbortController;
 }
 
 const LOG_FLUSH_MS = 200;
 const PROGRESS_EMIT_MS = 150;
-const FINISHED_STATUSES = new Set(["completed", "failed", "cancelled"]);
+/** Quitting waits this long for tools to stop and temp files to go. */
+const SHUTDOWN_LIMIT_MS = 5000;
+const INTERRUPTED_MESSAGE = "Liner was closed before this download finished.";
+const FINISHED_STATUSES = new Set<JobStatus>(["completed", "failed", "cancelled"]);
 /**
  * Downloads that run at once; the rest wait their turn as "queued". More than a few
  * mostly compete with each other for the connection and get the sites to throttle.
@@ -70,21 +77,38 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
-function errorMessage(error: unknown): string {
-  if (error instanceof CommandExecutionError) {
-    const lines = error.stderr
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    // yt-dlp prints warnings before the line that says what went wrong.
-    const reason = lines.find((line) => line.startsWith("ERROR:")) ?? lines[0];
-
-    if (reason) {
-      return `${error.message}. ${reason}`;
-    }
+/** Thrown to unwind work on a job that was cancelled or removed; it is not a failure. */
+class JobStoppedError extends Error {
+  constructor() {
+    super("This download was cancelled.");
+    this.name = "JobStoppedError";
   }
+}
 
-  return error instanceof Error ? error.message : "Unknown failure";
+/** A finished file whose tags are being changed again, as opposed to a first save. */
+function isRetag(job: ExtractionJobRecord): boolean {
+  return job.status === "tagging" && Boolean(job.outputPath);
+}
+
+/** Settles a job that was still open when the app closed. Its temp files are gone. */
+function settleInterruptedJob(job: ExtractionJobRecord): ExtractionJobRecord {
+  if (FINISHED_STATUSES.has(job.status)) {
+    return job;
+  }
+  if (isRetag(job)) {
+    // The saved file is only replaced as the last step, so it is still there with its old tags.
+    return { ...job, status: "completed", progress: undefined };
+  }
+  return { ...job, status: "cancelled", error: INTERRUPTED_MESSAGE, progress: undefined };
+}
+
+/** Only web links go to yt-dlp, which would read other text as a file, a search or an option. */
+function isWebLink(text: string): boolean {
+  try {
+    return /^https?:$/.test(new URL(text).protocol);
+  } catch {
+    return false;
+  }
 }
 
 export interface DownloadOrchestratorOptions {
@@ -111,6 +135,9 @@ export class DownloadOrchestrator extends EventEmitter {
   private runningJobs = 0;
   /** Tag searches started while the file was still downloading. */
   private readonly matches = new Map<string, Promise<ResolveCandidatesOutput>>();
+  /** Work in progress on any job, so quitting can wait for it to stop. */
+  private readonly activeWork = new Set<Promise<unknown>>();
+  private closing = false;
 
   constructor(options: DownloadOrchestratorOptions) {
     super();
@@ -125,13 +152,13 @@ export class DownloadOrchestrator extends EventEmitter {
 
     this.settings = await this.settingsStore.load();
     const history = await this.historyStore.list();
-    for (const item of history) {
-      // The downloaded file waiting to be trimmed is only known to the session that made it.
-      if (item.status === "awaiting_trim" || item.status === "trimming") {
-        item.status = "cancelled";
-        item.error = "Liner closed before the clip was trimmed.";
+    // Oldest first, because saving a repaired job moves it to the front of the history.
+    for (const item of [...history].reverse()) {
+      const settled = settleInterruptedJob(item);
+      this.jobs.set(settled.jobId, settled);
+      if (settled !== item) {
+        await this.historyStore.upsert(settled);
       }
-      this.jobs.set(item.jobId, item);
     }
     this.initialized = true;
     this.schedulePreflight();
@@ -142,10 +169,7 @@ export class DownloadOrchestrator extends EventEmitter {
   }
 
   async updateSettings(next: Settings): Promise<void> {
-    this.settings = {
-      ...DEFAULT_SETTINGS,
-      ...next
-    };
+    this.settings = normalizeSettings(next);
     await this.settingsStore.save(this.settings);
   }
 
@@ -173,7 +197,83 @@ export class DownloadOrchestrator extends EventEmitter {
   /** Writes pending history to disk. Call before quitting. */
   async flush(): Promise<void> {
     this.flushLogs();
-    await this.historyStore.flush();
+    await Promise.all([this.historyStore.flush(), this.settingsStore.flush()]);
+  }
+
+  /** Downloads that quitting now would throw away: running, queued, or waiting for the user. */
+  countUnfinished(): number {
+    let count = 0;
+    for (const job of this.jobs.values()) {
+      if (!FINISHED_STATUSES.has(job.status)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  hasUnsavedChanges(): boolean {
+    return this.historyStore.hasUnsavedChanges();
+  }
+
+  /** Stops every tool, deletes temp files and saves the history. The app can quit afterwards. */
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    this.queue.length = 0;
+
+    const tempDirs: string[] = [];
+    for (const pending of this.pendingChoices.values()) {
+      tempDirs.push(pending.tempDir);
+    }
+    for (const pending of this.pendingTrims.values()) {
+      pending.reading.abort();
+      tempDirs.push(pending.tempDir);
+    }
+    this.pendingChoices.clear();
+    this.pendingTrims.clear();
+
+    for (const job of Array.from(this.jobs.values())) {
+      const settled = settleInterruptedJob(job);
+      if (settled !== job) {
+        this.jobs.set(job.jobId, settled);
+        await this.historyStore.upsert(settled);
+      }
+    }
+    for (const controller of this.controllers.values()) {
+      controller.abort();
+    }
+
+    const cleanUp = Promise.allSettled([...this.activeWork, ...tempDirs.map((dir) => removeTempDir(dir))]);
+    let limit: NodeJS.Timeout | undefined;
+    await Promise.race([
+      cleanUp,
+      new Promise<void>((resolve) => {
+        limit = setTimeout(resolve, SHUTDOWN_LIMIT_MS);
+      })
+    ]);
+    clearTimeout(limit);
+    await this.flush();
+  }
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.activeWork.add(work);
+    const done = (): void => {
+      this.activeWork.delete(work);
+    };
+    work.then(done, done);
+    return work;
+  }
+
+  /** Registers a way to stop the work that is about to start on a job. */
+  private startController(jobId: string): AbortController {
+    const controller = new AbortController();
+    this.controllers.set(jobId, controller);
+    return controller;
+  }
+
+  private endController(jobId: string, controller: AbortController): void {
+    if (this.controllers.get(jobId) === controller) {
+      this.controllers.delete(jobId);
+    }
   }
 
   private schedulePreflight(): void {
@@ -194,6 +294,8 @@ export class DownloadOrchestrator extends EventEmitter {
         this.preflightPromise = undefined;
         throw error;
       });
+    // Whoever awaits the check sees the error; a check nobody waits for must not crash the app.
+    this.preflightPromise.catch(() => undefined);
   }
 
   private async ensurePreflightReady(): Promise<void> {
@@ -221,6 +323,8 @@ export class DownloadOrchestrator extends EventEmitter {
   private async persistAndEmit(job: ExtractionJobRecord): Promise<void> {
     this.jobs.set(job.jobId, job);
     await this.historyStore.upsert(job);
+    // The record carries its whole log, so lines still waiting to be sent would arrive twice.
+    this.pendingLogLines.delete(job.jobId);
     const event: JobEvent = {
       type: "job-status",
       job
@@ -296,8 +400,9 @@ export class DownloadOrchestrator extends EventEmitter {
 
   private async updateJob(jobId: string, patch: Partial<ExtractionJobRecord>): Promise<ExtractionJobRecord> {
     const previous = this.jobs.get(jobId);
-    if (!previous) {
-      throw new Error(`Job ${jobId} not found`);
+    // Removed or cancelled while something was still working on it: stop that work here.
+    if (!previous || previous.status === "cancelled") {
+      throw new JobStoppedError();
     }
 
     const merged: ExtractionJobRecord = {
@@ -316,6 +421,9 @@ export class DownloadOrchestrator extends EventEmitter {
 
   async createJob(input: CreateJobInput): Promise<ExtractionJobRecord> {
     await this.initialize();
+    if (!isWebLink(input.url)) {
+      throw new Error("That doesn't look like a link. Copy the address from YouTube or SoundCloud.");
+    }
 
     const jobId = randomUUID();
     const createdAt = nowIso();
@@ -342,12 +450,13 @@ export class DownloadOrchestrator extends EventEmitter {
     this.queue.push(jobId);
     this.startQueuedJobs();
 
-    return job;
+    // It may have started already, and then "queued" is out of date.
+    return this.jobs.get(jobId) ?? job;
   }
 
   /** Starts waiting jobs while there are free slots. */
   private startQueuedJobs(): void {
-    while (this.runningJobs < MAX_CONCURRENT_JOBS && this.queue.length > 0) {
+    while (!this.closing && this.runningJobs < MAX_CONCURRENT_JOBS && this.queue.length > 0) {
       const jobId = this.queue.shift();
       // Cancelled or removed while it waited.
       if (!jobId || this.jobs.get(jobId)?.status !== "queued") {
@@ -355,12 +464,13 @@ export class DownloadOrchestrator extends EventEmitter {
       }
 
       this.runningJobs += 1;
-      void this.runJob(jobId)
+      const work = this.runJob(jobId)
         .catch((error: unknown) => this.failJob(jobId, error))
         .finally(() => {
           this.runningJobs -= 1;
           this.startQueuedJobs();
         });
+      void this.track(work);
     }
   }
 
@@ -372,8 +482,7 @@ export class DownloadOrchestrator extends EventEmitter {
       return;
     }
 
-    const message = errorMessage(error);
-    this.appendLog(jobId, `ERROR: ${message}`);
+    const message = this.logFailure(jobId, error);
 
     try {
       await this.updateJob(jobId, {
@@ -383,6 +492,16 @@ export class DownloadOrchestrator extends EventEmitter {
     } catch {
       // Job might have been deleted from history while the task was stopping.
     }
+  }
+
+  /** Writes a failure to the job's log and returns the message to show. */
+  private logFailure(jobId: string, error: unknown): string {
+    const message = describeError(error);
+    if (error instanceof Error && error.message !== message) {
+      this.appendLog(jobId, error.message);
+    }
+    this.appendLog(jobId, `ERROR: ${message}`);
+    return message;
   }
 
   /** Begins the tag search as soon as the link's details are known, alongside the download. */
@@ -399,43 +518,37 @@ export class DownloadOrchestrator extends EventEmitter {
       return undefined;
     }
 
-    const cancellableStatuses = new Set([
-      "queued",
-      "analyzing",
-      "downloading",
-      "awaiting_trim",
-      "trimming",
-      "resolving_metadata",
-      "awaiting_user_choice",
-      "tagging"
-    ]);
-
-    if (!cancellableStatuses.has(existing.status)) {
+    if (FINISHED_STATUSES.has(existing.status)) {
       return existing;
     }
 
-    const controller = this.controllers.get(jobId);
-    if (controller) {
-      controller.abort();
-      this.controllers.delete(jobId);
+    this.controllers.get(jobId)?.abort();
+    this.controllers.delete(jobId);
+    if (isRetag(existing)) {
+      // Only the edit stops. The saved file and its old tags stay (see retagCompletedJob).
+      return existing;
     }
+
     this.matches.delete(jobId);
+    const cancelled = await this.updateJob(jobId, { status: "cancelled", error: undefined });
+    await this.discardPending(jobId);
+    return cancelled;
+  }
 
-    if (this.pendingChoices.has(jobId)) {
-      const pending = this.pendingChoices.get(jobId);
-      this.pendingChoices.delete(jobId);
-      if (pending) {
-        await rm(pending.tempDir, { recursive: true, force: true });
-      }
+  /** Deletes the download behind a job that was waiting for the user. */
+  private async discardPending(jobId: string): Promise<void> {
+    const choice = this.pendingChoices.get(jobId);
+    const trim = this.pendingTrims.get(jobId);
+    this.pendingChoices.delete(jobId);
+    this.pendingTrims.delete(jobId);
+    trim?.reading.abort();
+
+    if (choice) {
+      await removeTempDir(choice.tempDir);
     }
-
-    const pendingTrim = this.pendingTrims.get(jobId);
-    if (pendingTrim) {
-      this.pendingTrims.delete(jobId);
-      await rm(pendingTrim.tempDir, { recursive: true, force: true }).catch(() => undefined);
+    if (trim) {
+      await removeTempDir(trim.tempDir);
     }
-
-    return this.updateJob(jobId, { status: "cancelled" });
   }
 
   async deleteJob(jobId: string): Promise<boolean> {
@@ -444,28 +557,25 @@ export class DownloadOrchestrator extends EventEmitter {
       return false;
     }
 
-    if (this.controllers.has(jobId) || this.pendingChoices.has(jobId) || this.pendingTrims.has(jobId)) {
-      await this.cancelJob(jobId);
-    }
-
     this.jobs.delete(jobId);
+    this.controllers.get(jobId)?.abort();
     this.controllers.delete(jobId);
     this.matches.delete(jobId);
-
-    const pending = this.pendingChoices.get(jobId);
-    this.pendingChoices.delete(jobId);
-    if (pending) {
-      await rm(pending.tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    this.pendingLogLines.delete(jobId);
+    this.lastProgressEmit.delete(jobId);
 
     await this.historyStore.delete(jobId);
+    await this.discardPending(jobId);
     return true;
   }
 
-  /** Removes finished, failed and cancelled jobs, leaving anything still running or waiting. */
-  async clearFinished(): Promise<void> {
+  /**
+   * Removes finished, failed and cancelled jobs, leaving anything still running or
+   * waiting. With a list of ids, only those: the ones the user saw when they asked.
+   */
+  async clearFinished(jobIds?: string[]): Promise<void> {
     for (const job of Array.from(this.jobs.values())) {
-      if (FINISHED_STATUSES.has(job.status)) {
+      if (FINISHED_STATUSES.has(job.status) && (!jobIds || jobIds.includes(job.jobId))) {
         this.jobs.delete(job.jobId);
         await this.historyStore.delete(job.jobId);
       }
@@ -478,149 +588,184 @@ export class DownloadOrchestrator extends EventEmitter {
     }
     this.controllers.clear();
 
-    for (const pending of [...this.pendingChoices.values(), ...this.pendingTrims.values()]) {
-      await rm(pending.tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
-    this.pendingChoices.clear();
-    this.pendingTrims.clear();
     this.matches.clear();
     this.queue.length = 0;
-
     this.jobs.clear();
     await this.historyStore.clear();
+    for (const jobId of [...this.pendingChoices.keys(), ...this.pendingTrims.keys()]) {
+      await this.discardPending(jobId);
+    }
   }
 
+  /** Saves a reviewed download with the chosen tags, or changes the tags of a finished one. */
   async chooseMetadata(input: ChooseMetadataInput): Promise<ExtractionJobRecord> {
-    const pending = this.pendingChoices.get(input.jobId);
+    const { jobId, candidate } = input;
+    const pending = this.pendingChoices.get(jobId);
     if (pending) {
-      this.pendingChoices.delete(input.jobId);
-      await this.updateJob(input.jobId, {
-        status: "tagging",
-        selectedMetadata: input.candidate.metadata
-      });
+      this.pendingChoices.delete(jobId);
+      await this.track(this.saveWithTags(jobId, pending, candidate));
 
-      return this.finalizeJob(input.jobId, pending.tempDir, pending.downloadedAudioPath, input.candidate);
+      const saved = this.jobs.get(jobId);
+      if (!saved) {
+        throw new JobStoppedError();
+      }
+      if (saved.status === "awaiting_user_choice") {
+        throw new Error(saved.error ?? "The song could not be saved.");
+      }
+      return saved;
     }
 
-    const existing = this.jobs.get(input.jobId);
+    const existing = this.jobs.get(jobId);
     if (!existing) {
-      throw new Error("Job not found.");
+      throw new Error("This download is no longer in the list.");
     }
     if (existing.status !== "completed" || !existing.outputPath) {
-      throw new Error("No metadata selection is pending for this job.");
+      throw new Error("This download isn't waiting for tags.");
     }
     if (existing.request.qualityMode === "video_mp4") {
-      throw new Error("Metadata re-apply is not available for MP4 video jobs.");
+      throw new Error("Videos don't have tags to edit.");
     }
-
-    await this.updateJob(input.jobId, {
-      status: "tagging",
-      selectedMetadata: input.candidate.metadata
-    });
-
-    return this.retagCompletedJob(input.jobId, input.candidate);
+    return this.track(this.retagCompletedJob(existing, existing.outputPath, input));
   }
 
   private async runJob(jobId: string): Promise<void> {
-    const controller = new AbortController();
-    this.controllers.set(jobId, controller);
+    const controller = this.startController(jobId);
     let tempDir: string | undefined;
 
     try {
-      await this.updateJob(jobId, { status: "analyzing" });
-
+      const { request } = await this.updateJob(jobId, { status: "analyzing" });
       await this.ensurePreflightReady();
+      await this.checkOutputFolder(request.outputRoot);
 
-      const existing = this.jobs.get(jobId);
-      if (!existing) {
-        throw new Error("Job disappeared from queue.");
-      }
-
-      tempDir = await mkdtemp(path.join(os.tmpdir(), "audio-ripper-"));
-      const { videoInfo, infoJsonPath } = await analyzeVideo(
-        existing.request.url,
-        existing.request.qualityMode,
-        tempDir,
-        controller.signal
-      );
+      tempDir = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX));
+      const { videoInfo, infoJsonPath } = await analyzeVideo(request.url, request.qualityMode, tempDir, controller.signal);
       await this.updateJob(jobId, {
         status: "downloading",
         videoInfo
       });
 
-      const video = existing.request.qualityMode === "video_mp4";
+      const video = request.qualityMode === "video_mp4";
       if (!video) {
         this.startMatching(jobId, videoInfo, controller.signal);
       }
+      const downloadArgs = {
+        url: request.url,
+        infoJsonPath,
+        tempDir,
+        expectedVideoId: videoInfo.id,
+        downloadSpeedProfile: request.downloadSpeedProfile || "balanced",
+        signal: controller.signal,
+        onLog: (line: string) => this.appendLog(jobId, line)
+      };
       const downloadedPath = video
-        ? await downloadVideoAsMp4({
-            url: existing.request.url,
-            infoJsonPath,
-            tempDir,
-            expectedVideoId: videoInfo.id,
-            downloadSpeedProfile: existing.request.downloadSpeedProfile || "balanced",
-            signal: controller.signal,
-            onLog: (line) => this.appendLog(jobId, line)
-          })
-        : await downloadAudio({
-            url: existing.request.url,
-            infoJsonPath,
-            formatId: videoInfo.selectedFormat.formatId,
-            downloadSpeedProfile: existing.request.downloadSpeedProfile || "balanced",
-            tempDir,
-            expectedVideoId: videoInfo.id,
-            signal: controller.signal,
-            onLog: (line) => this.appendLog(jobId, line)
-          });
+        ? await downloadVideoAsMp4(downloadArgs)
+        : await downloadAudio({ ...downloadArgs, formatId: videoInfo.selectedFormat.formatId });
+      controller.signal.throwIfAborted();
 
-      if (existing.request.trim) {
+      if (request.trim) {
         // Register the pending trim before announcing it, so the editor can load the file at once.
-        this.pendingTrims.set(jobId, { tempDir, downloadedPath, infoJsonPath });
-        this.controllers.delete(jobId);
-        await this.updateJob(jobId, { status: "awaiting_trim" });
+        this.pendingTrims.set(jobId, { tempDir, downloadedPath, infoJsonPath, reading: new AbortController() });
+        // From here the pending trim owns the temp folder.
         tempDir = undefined;
+        await this.updateJob(jobId, { status: "awaiting_trim" });
         return;
       }
 
-      await this.continueAfterDownload(jobId, tempDir, downloadedPath);
+      const ownedDir = tempDir;
       tempDir = undefined;
+      await this.continueAfterDownload(jobId, ownedDir, downloadedPath, controller.signal);
     } finally {
+      this.endController(jobId, controller);
       if (tempDir) {
-        await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+        await removeTempDir(tempDir);
       }
     }
   }
 
-  /** Everything after the file is downloaded (and trimmed, if asked): tags for audio, then the library. */
-  private async continueAfterDownload(jobId: string, tempDir: string, downloadedPath: string): Promise<void> {
-    const existing = this.jobs.get(jobId);
-    if (!existing?.videoInfo) {
-      throw new Error("Job disappeared from queue.");
+  /** Finds out that the library can't be written to now, not after a long download. */
+  private async checkOutputFolder(folder: string): Promise<void> {
+    try {
+      await ensureWritableDir(folder);
+    } catch {
+      throw new Error(`The download folder (${folder}) isn't available. Reconnect its drive, or choose another folder in Settings.`);
     }
-    const videoInfo = existing.videoInfo;
+  }
 
-    if (existing.request.qualityMode === "video_mp4") {
-      const finalOutputPath = await moveVideoIntoLibrary({
-        stagedFilePath: downloadedPath,
-        outputRoot: existing.request.outputRoot,
-        title: videoInfo.title
-      });
-      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-
-      this.controllers.delete(jobId);
-      await this.updateJob(jobId, {
-        status: "completed",
-        outputPath: finalOutputPath,
-        warnings: existing.warnings
-      });
-      return;
+  /**
+   * The folder to save a finished download in. That is the one from when it was
+   * added, unless its drive is gone and another was chosen in Settings since.
+   */
+  private async libraryFolderFor(job: ExtractionJobRecord): Promise<string> {
+    const current = this.settings.outputRoot;
+    if (current === job.request.outputRoot) {
+      await this.checkOutputFolder(current);
+      return current;
     }
+    try {
+      await ensureWritableDir(job.request.outputRoot);
+      return job.request.outputRoot;
+    } catch {
+      await this.checkOutputFolder(current);
+      await this.updateJob(job.jobId, { request: { ...job.request, outputRoot: current } });
+      return current;
+    }
+  }
 
+  /**
+   * Everything after the file is downloaded (and trimmed, if asked): tags for audio,
+   * then the library. Takes over the temp folder and deletes it, unless the job
+   * ends up waiting for the user, who still needs the file in it.
+   */
+  private async continueAfterDownload(jobId: string, tempDir: string, downloadedPath: string, signal: AbortSignal): Promise<void> {
+    try {
+      const existing = this.jobs.get(jobId);
+      if (!existing?.videoInfo) {
+        throw new JobStoppedError();
+      }
+
+      if (existing.request.qualityMode === "video_mp4") {
+        await this.saveVideo(existing, existing.videoInfo.title, downloadedPath, signal);
+        return;
+      }
+
+      const bestCandidate = await this.matchTags(existing, existing.videoInfo, signal);
+      const pending: PendingChoiceContext = { tempDir, downloadedAudioPath: downloadedPath };
+      const threshold = this.settings.metadataAutoSelectThreshold;
+      // At 100% the user asked to see every song, even a perfect match.
+      if (bestCandidate && threshold < 1 && bestCandidate.score >= threshold) {
+        await this.saveWithTags(jobId, pending, bestCandidate);
+        return;
+      }
+
+      // Register the pending choice before announcing it, so an immediate answer finds it.
+      this.pendingChoices.set(jobId, pending);
+      await this.updateJob(jobId, { status: "awaiting_user_choice" });
+    } finally {
+      if (this.pendingChoices.get(jobId)?.tempDir !== tempDir) {
+        await removeTempDir(tempDir);
+      }
+    }
+  }
+
+  private async saveVideo(job: ExtractionJobRecord, title: string, downloadedPath: string, signal: AbortSignal): Promise<void> {
+    await this.updateJob(job.jobId, { status: "tagging" });
+    const outputPath = await moveVideoIntoLibrary({
+      stagedFilePath: downloadedPath,
+      outputRoot: await this.libraryFolderFor(job),
+      title,
+      signal
+    });
+    await this.undoIfStopped(signal, outputPath);
+    await this.updateJob(job.jobId, { status: "completed", outputPath });
+  }
+
+  /** Waits for the tag search, records what it found and returns the best match. */
+  private async matchTags(job: ExtractionJobRecord, videoInfo: YouTubeVideoInfo, signal: AbortSignal): Promise<MetadataCandidate | undefined> {
+    const { jobId } = job;
     const probeInfo = probeInfoFromFormat(videoInfo);
-    if (existing.trimRange) {
-      probeInfo.duration = existing.trimRange.end - existing.trimRange.start;
+    if (job.trimRange) {
+      probeInfo.duration = job.trimRange.end - job.trimRange.start;
     }
-
     await this.updateJob(jobId, {
       status: "resolving_metadata",
       probeInfo
@@ -629,43 +774,30 @@ export class DownloadOrchestrator extends EventEmitter {
     // Usually finished already: the search ran while the file was downloading.
     const earlyMatch = this.matches.get(jobId);
     this.matches.delete(jobId);
-    const metadataResolution = await (earlyMatch ?? resolveCandidatesFromVideo(videoInfo, this.controllers.get(jobId)?.signal));
-    // Compare the top candidate with the user's own threshold, not the resolver's default.
-    const bestCandidate = metadataResolution.candidates[0];
+    const found = await (earlyMatch ?? resolveCandidatesFromVideo(videoInfo, signal));
+    signal.throwIfAborted();
 
-    const warnings = [...existing.warnings];
-    if (metadataResolution.lookupError) {
-      this.appendLog(jobId, `Tag search failed: ${metadataResolution.lookupError}. Offering the link's own details instead.`);
+    const warnings = [...job.warnings];
+    if (found.lookupError) {
+      this.appendLog(jobId, `Tag search failed: ${found.lookupError}. Offering the link's own details instead.`);
       warnings.push({
         code: "metadata_lookup_failed",
-        message: `MusicBrainz could not be searched (${metadataResolution.lookupError}), so only the link's own details are offered.`
+        message: `MusicBrainz could not be searched (${found.lookupError}), so only the link's own details are offered.`
       });
     }
-
     await this.updateJob(jobId, {
-      metadataCandidates: metadataResolution.candidates,
+      metadataCandidates: found.candidates,
       warnings
     });
+    return found.candidates[0];
+  }
 
-    if (!bestCandidate || bestCandidate.score < this.settings.metadataAutoSelectThreshold) {
-      // Register the pending choice before announcing it, so an immediate answer finds it.
-      this.pendingChoices.set(jobId, {
-        tempDir,
-        downloadedAudioPath: downloadedPath
-      });
-      await this.updateJob(jobId, {
-        status: "awaiting_user_choice"
-      });
-      this.controllers.delete(jobId);
-      return;
+  /** Removes a file that reached the library just as its job was cancelled or removed. */
+  private async undoIfStopped(signal: AbortSignal, outputPath: string): Promise<void> {
+    if (signal.aborted) {
+      await rm(outputPath, { force: true }).catch(() => undefined);
+      throw new JobStoppedError();
     }
-
-    await this.updateJob(jobId, {
-      status: "tagging",
-      selectedMetadata: bestCandidate.metadata
-    });
-
-    await this.finalizeJob(jobId, tempDir, downloadedPath, bestCandidate);
   }
 
   /** The waveform and playable address of a download waiting to be trimmed. */
@@ -676,14 +808,17 @@ export class DownloadOrchestrator extends EventEmitter {
     }
     const audioOnly = this.jobs.get(jobId)?.request.qualityMode !== "video_mp4";
     pending.waveform ??= Promise.all([
-      readWaveform(pending.downloadedPath),
+      readWaveform(pending.downloadedPath, undefined, pending.reading.signal),
       audioOnly ? readPreviewUrl(pending.infoJsonPath) : undefined
-    ]).then(([{ duration, peaks }, previewUrl]) => ({
-      mediaUrl: `liner-media://${jobId}/`,
-      duration: duration || this.jobs.get(jobId)?.videoInfo?.duration || 0,
-      peaks,
-      previewUrl
-    }));
+    ]).then(([{ duration, peaks }, previewUrl]) => {
+      pending.measuredDuration = duration || undefined;
+      return {
+        mediaUrl: `liner-media://${jobId}/`,
+        duration: duration || this.jobs.get(jobId)?.videoInfo?.duration || 0,
+        peaks,
+        previewUrl
+      };
+    });
     pending.waveform.catch(() => {
       // Let the next request try again.
       if (this.pendingTrims.get(jobId) === pending) {
@@ -705,161 +840,216 @@ export class DownloadOrchestrator extends EventEmitter {
     if (!pending || !job) {
       throw new Error("This download is not waiting to be trimmed.");
     }
-    const range = input.range ? normalizeTrimRange(input.range, job.videoInfo?.duration) : undefined;
+    // Sites round the length to whole seconds, so the file itself knows better where it ends.
+    const duration = pending.measuredDuration ?? job.videoInfo?.duration;
+    const range = input.range ? normalizeTrimRange(input.range, duration) : undefined;
     this.pendingTrims.delete(input.jobId);
+    pending.reading.abort();
 
-    const controller = new AbortController();
-    this.controllers.set(input.jobId, controller);
+    const controller = this.startController(input.jobId);
+    const video = job.request.qualityMode === "video_mp4";
+    const nextStatus: JobStatus = video ? "tagging" : "resolving_metadata";
     const updated = await this.updateJob(input.jobId, {
-      status: range ? "trimming" : job.status,
+      status: range ? "trimming" : nextStatus,
       trimRange: range
     });
 
-    void (async () => {
-      let tempDir: string | undefined = pending.tempDir;
-      try {
-        let mediaPath = pending.downloadedPath;
-        if (range) {
-          this.appendLog(input.jobId, `Trimming to ${range.start.toFixed(1)} s – ${range.end.toFixed(1)} s`);
-          mediaPath = await trimMedia({
-            inputPath: pending.downloadedPath,
-            outputDir: pending.tempDir,
-            range,
-            video: job.request.qualityMode === "video_mp4",
-            signal: controller.signal,
-            onLog: (line) => this.appendLog(input.jobId, line)
-          });
-          await rm(pending.downloadedPath, { force: true }).catch(() => undefined);
-        }
-        await this.continueAfterDownload(input.jobId, pending.tempDir, mediaPath);
-        tempDir = undefined;
-      } catch (error: unknown) {
-        if (!this.jobs.has(input.jobId) || this.jobs.get(input.jobId)?.status === "cancelled") {
-          return;
-        }
-        const message = errorMessage(error);
-        this.appendLog(input.jobId, `ERROR: ${message}`);
-        this.controllers.delete(input.jobId);
-        await this.updateJob(input.jobId, { status: "failed", error: message }).catch(() => undefined);
-      } finally {
-        if (tempDir) {
-          await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-        }
-      }
-    })();
+    const work = this.finishTrim(input.jobId, pending, range, video, controller.signal)
+      .catch((error: unknown) => this.failJob(input.jobId, error))
+      .finally(() => this.endController(input.jobId, controller));
+    void this.track(work);
 
     return updated;
   }
 
-  private async finalizeJob(
-    jobId: string,
-    tempDir: string,
-    downloadedAudioPath: string,
-    selectedCandidate: MetadataCandidate
-  ): Promise<ExtractionJobRecord> {
+  private async finishTrim(jobId: string, pending: PendingTrimContext, range: TrimRange | undefined, video: boolean, signal: AbortSignal): Promise<void> {
+    let mediaPath = pending.downloadedPath;
+    if (range) {
+      this.appendLog(jobId, `Trimming to ${range.start.toFixed(1)} s – ${range.end.toFixed(1)} s`);
+      try {
+        mediaPath = await trimMedia({
+          inputPath: pending.downloadedPath,
+          outputDir: pending.tempDir,
+          range,
+          video,
+          signal,
+          onLog: (line) => this.appendLog(jobId, line)
+        });
+      } catch (error: unknown) {
+        await removeTempDir(pending.tempDir);
+        throw error;
+      }
+      await rm(pending.downloadedPath, { force: true }).catch(() => undefined);
+    }
+    await this.continueAfterDownload(jobId, pending.tempDir, mediaPath, signal);
+  }
+
+  /**
+   * Tags the downloaded file and moves it into the library. When that fails the
+   * download is kept and the job goes (back) to review with the reason, so a full
+   * disk or an unplugged drive doesn't cost the user the whole download.
+   */
+  private async saveWithTags(jobId: string, pending: PendingChoiceContext, candidate: MetadataCandidate): Promise<void> {
+    const running = this.controllers.get(jobId);
+    const controller = running ?? this.startController(jobId);
+
+    try {
+      await this.updateJob(jobId, {
+        status: "tagging",
+        selectedMetadata: candidate.metadata,
+        error: undefined
+      });
+      await this.finalizeJob(jobId, pending, candidate, controller.signal);
+    } catch (error: unknown) {
+      const stopped = controller.signal.aborted || error instanceof JobStoppedError || !this.jobs.has(jobId);
+      if (stopped || !(await fileExists(pending.downloadedAudioPath))) {
+        if (!stopped) {
+          await this.failJob(jobId, error);
+        }
+        return;
+      }
+      const message = this.logFailure(jobId, error);
+      this.pendingChoices.set(jobId, pending);
+      await this.updateJob(jobId, {
+        status: "awaiting_user_choice",
+        selectedMetadata: undefined,
+        error: message
+      }).catch(() => this.discardPending(jobId));
+    } finally {
+      if (!running) {
+        this.endController(jobId, controller);
+      }
+      if (this.pendingChoices.get(jobId) !== pending) {
+        await removeTempDir(pending.tempDir);
+      }
+    }
+  }
+
+  private async finalizeJob(jobId: string, pending: PendingChoiceContext, candidate: MetadataCandidate, signal: AbortSignal): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) {
-      throw new Error("Job not found during finalize.");
+      throw new JobStoppedError();
     }
+    const { metadata } = candidate;
+    const outputRoot = await this.libraryFolderFor(job);
 
-    const warnings: ExtractionWarning[] = [...job.warnings];
-    const metadata: TrackMetadata = selectedCandidate.metadata;
-
-    await ensureDir(job.request.outputRoot);
-
-    const taggingResult = await applyTags({
-      inputPath: downloadedAudioPath,
-      outputDir: tempDir,
+    const tagged = await applyTags({
+      inputPath: pending.downloadedAudioPath,
+      outputDir: pending.tempDir,
       metadata,
       qualityMode: job.request.qualityMode,
       embedArtwork: job.request.embedArtwork,
-      coverArtUrl: selectedCandidate.coverArtUrl,
-      coverArtDataUrl: selectedCandidate.coverArtDataUrl,
-      signal: this.controllers.get(jobId)?.signal,
+      coverArtUrl: candidate.coverArtUrl,
+      coverArtDataUrl: candidate.coverArtDataUrl,
+      signal,
       onLog: (line) => this.appendLog(jobId, line)
     });
+    signal.throwIfAborted();
 
-    warnings.push(...taggingResult.warnings);
-
-    const finalOutputPath = await moveIntoLibrary({
-      stagedFilePath: taggingResult.outputPath,
-      outputRoot: job.request.outputRoot,
-      metadata
+    const outputPath = await moveIntoLibrary({
+      stagedFilePath: tagged.outputPath,
+      outputRoot,
+      metadata,
+      signal
     });
-
-    if (taggingResult.sidecarCoverPath) {
-      const coverTarget = path.join(path.dirname(finalOutputPath), "cover.jpg");
-      try {
-        await stat(coverTarget);
-      } catch {
-        await rename(taggingResult.sidecarCoverPath, coverTarget).catch(() => undefined);
-      }
+    await this.undoIfStopped(signal, outputPath);
+    if (tagged.sidecarCoverPath) {
+      await placeCover(tagged.sidecarCoverPath, outputPath, metadata.album).catch(() => undefined);
+      await this.undoIfStopped(signal, outputPath);
     }
 
-    await rm(tempDir, { recursive: true, force: true });
-    this.controllers.delete(jobId);
-
-    return this.updateJob(jobId, {
+    await this.updateJob(jobId, {
       status: "completed",
-      outputPath: finalOutputPath,
-      warnings,
-      selectedMetadata: metadata
+      outputPath,
+      warnings: [...job.warnings, ...tagged.warnings]
     });
   }
 
-  private async retagCompletedJob(jobId: string, selectedCandidate: MetadataCandidate): Promise<ExtractionJobRecord> {
-    const job = this.jobs.get(jobId);
-    if (!job || !job.outputPath) {
-      throw new Error("Job output not found during re-tagging.");
+  /**
+   * Writes new tags to a finished file. The old file stays in place until the new
+   * one is ready, so a failed or cancelled edit leaves everything as it was.
+   */
+  private async retagCompletedJob(job: ExtractionJobRecord, previousPath: string, input: ChooseMetadataInput): Promise<ExtractionJobRecord> {
+    const { jobId } = job;
+    const { candidate, keepArtwork } = input;
+    const { metadata } = candidate;
+    if (!(await fileExists(previousPath))) {
+      throw new Error("The file was moved or deleted, so its tags can't be changed.");
     }
 
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), "audio-ripper-retag-"));
-    const warnings: ExtractionWarning[] = [...job.warnings];
-    const metadata: TrackMetadata = selectedCandidate.metadata;
-    const previousOutputPath = job.outputPath;
-
+    const controller = this.startController(jobId);
+    let tempDir: string | undefined;
     try {
-      const taggingResult = await applyTags({
-        inputPath: previousOutputPath,
+      await this.updateJob(jobId, { status: "tagging" });
+      tempDir = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX));
+      const tagged = await applyTags({
+        inputPath: previousPath,
         outputDir: tempDir,
         metadata,
         qualityMode: job.request.qualityMode,
         embedArtwork: job.request.embedArtwork,
-        coverArtUrl: selectedCandidate.coverArtUrl,
-        coverArtDataUrl: selectedCandidate.coverArtDataUrl,
-        signal: this.controllers.get(jobId)?.signal,
+        coverArtUrl: candidate.coverArtUrl,
+        coverArtDataUrl: candidate.coverArtDataUrl,
+        retag: true,
+        keepArtwork,
+        signal: controller.signal,
         onLog: (line) => this.appendLog(jobId, line)
       });
+      controller.signal.throwIfAborted();
 
-      warnings.push(...taggingResult.warnings);
-
-      const finalOutputPath = await moveIntoLibrary({
-        stagedFilePath: taggingResult.outputPath,
+      const outputPath = await moveIntoLibrary({
+        stagedFilePath: tagged.outputPath,
         outputRoot: job.request.outputRoot,
-        metadata
+        metadata,
+        replacePath: previousPath,
+        signal: controller.signal
+      }).catch(async (error: unknown) => {
+        // When the folder itself is fine, it is the old file that can't be replaced.
+        const folderIsFine = await ensureWritableDir(path.dirname(previousPath)).then(() => true, () => false);
+        throw folderIsFine ? describeReplaceError(error) : error;
       });
 
-      if (taggingResult.sidecarCoverPath) {
-        const coverTarget = path.join(path.dirname(finalOutputPath), "cover.jpg");
-        try {
-          await stat(coverTarget);
-        } catch {
-          await rename(taggingResult.sidecarCoverPath, coverTarget).catch(() => undefined);
+      // The new file is in place. Nothing below may turn the edit into a failure.
+      const { sidecarCoverPath } = tagged;
+      if (!holdsCover(outputPath)) {
+        const previous = { songPath: previousPath, album: job.selectedMetadata?.album ?? "" };
+        const next = { songPath: outputPath, album: metadata.album };
+        if (sidecarCoverPath) {
+          await placeCover(sidecarCoverPath, outputPath, metadata.album, true).catch(() => undefined);
+        }
+        if (keepArtwork) {
+          await carryCoverAlong(previous, next).catch(() => undefined);
+        } else {
+          await removeOldCover(previous, next, Boolean(sidecarCoverPath)).catch(() => undefined);
         }
       }
-
-      if (previousOutputPath !== finalOutputPath) {
-        await rm(previousOutputPath, { force: true }).catch(() => undefined);
+      if (!(await isSameFile(previousPath, outputPath))) {
+        await rm(previousPath, { force: true }).catch(() => undefined);
       }
 
-      return this.updateJob(jobId, {
+      const otherWarnings = job.warnings.filter((warning) => !isCoverWarning(warning));
+      return await this.updateJob(jobId, {
         status: "completed",
-        outputPath: finalOutputPath,
-        warnings,
+        outputPath,
+        warnings: [...otherWarnings, ...tagged.warnings],
         selectedMetadata: metadata
       });
+    } catch (error: unknown) {
+      if (!this.jobs.has(jobId)) {
+        throw new JobStoppedError();
+      }
+      if (controller.signal.aborted) {
+        await this.updateJob(jobId, { status: "completed" });
+        throw new Error("The change was cancelled, so the file keeps its old tags.");
+      }
+      const message = this.logFailure(jobId, error);
+      await this.updateJob(jobId, { status: "completed" });
+      throw new Error(message);
     } finally {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      this.endController(jobId, controller);
+      if (tempDir) {
+        await removeTempDir(tempDir);
+      }
     }
   }
 }
