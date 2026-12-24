@@ -1,4 +1,5 @@
 // Prepares the ffmpeg and yt-dlp builds that get bundled with the app.
+// Set YAR_TARGET_ARCH=arm64 on an Intel Mac to prepare an Apple Silicon build there.
 // Output: vendor/bin/<platform>-<arch>/ffmpeg[.exe] and vendor/bin/<platform>-<arch>/yt-dlp/<executable>
 import { execFileSync } from "node:child_process";
 import { createWriteStream } from "node:fs";
@@ -11,7 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
-const platformArch = `${process.platform}-${process.arch}`;
+const targetArch = process.env.YAR_TARGET_ARCH || process.arch;
+const platformArch = `${process.platform}-${targetArch}`;
 const targetDir = path.join(desktopRoot, "vendor", "bin", platformArch);
 const isWindows = process.platform === "win32";
 
@@ -26,11 +28,11 @@ function ytDlpAsset() {
     return { url: `${base}yt-dlp_macos.zip`, executable: "yt-dlp_macos", archive: true };
   }
   if (isWindows) {
-    const name = process.arch === "arm64" ? "yt-dlp_win_arm64.zip" : "yt-dlp_win.zip";
+    const name = targetArch === "arm64" ? "yt-dlp_win_arm64.zip" : "yt-dlp_win.zip";
     return { url: `${base}${name}`, executable: "yt-dlp.exe", archive: true };
   }
   if (process.platform === "linux") {
-    const name = process.arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
+    const name = targetArch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
     return { url: `${base}${name}`, executable: "yt-dlp", archive: false };
   }
   throw new Error(`Unsupported platform for yt-dlp bundling: ${platformArch}`);
@@ -56,10 +58,19 @@ async function downloadFile(url, destinationPath) {
 }
 
 async function prepareFfmpeg() {
+  const out = path.join(targetDir, isWindows ? "ffmpeg.exe" : "ffmpeg");
+  if (targetArch !== process.arch) {
+    // npm installed the ffmpeg for this machine, so fetch the other one straight to its place.
+    await rm(out, { force: true });
+    execFileSync(process.execPath, [require.resolve("ffmpeg-static/install.js")], {
+      stdio: "inherit",
+      env: { ...process.env, FFMPEG_BIN: out, npm_config_arch: targetArch }
+    });
+    return out;
+  }
   if (!ffmpegStatic) {
     throw new Error(`ffmpeg-static has no build for ${platformArch}`);
   }
-  const out = path.join(targetDir, isWindows ? "ffmpeg.exe" : "ffmpeg");
   await copyFile(ffmpegStatic, out);
   if (!isWindows) {
     await chmod(out, 0o755);
@@ -124,8 +135,10 @@ async function prepareYtDlp() {
   if (asset.archive) {
     const archivePath = path.join(ytDir, "download.zip");
     await downloadFile(asset.url, archivePath);
-    // bsdtar extracts zip files on macOS and Windows 10+.
-    execFileSync("tar", ["-xf", archivePath, "-C", ytDir], { stdio: "inherit" });
+    // bsdtar extracts zip files on macOS and Windows 10+. Git's own tar, which can
+    // come first on Windows, does not, so there it is called by its full path.
+    const tar = isWindows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+    execFileSync(tar, ["-xf", archivePath, "-C", ytDir], { stdio: "inherit" });
     await rm(archivePath, { force: true });
     if (process.platform === "darwin") {
       await restoreFrameworkSymlinks(path.join(ytDir, "_internal"));

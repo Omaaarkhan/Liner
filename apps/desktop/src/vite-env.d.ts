@@ -22,7 +22,12 @@ export interface ActionResult {
 /** The API the preload script exposes to the window. See electron/preload.cts. */
 export interface RipperBridge {
   platform: string;
-  appInfo: () => Promise<{ version: string; platform: string }>;
+  /** True where the window has no see-through material for the sidebar. */
+  solidSidebar: boolean;
+  appInfo: () => Promise<{ version: string; platform: string; newerVersion?: string }>;
+  /** Opens the page where the newest version can be downloaded. */
+  openReleases: () => Promise<void>;
+  onUpdateAvailable: (callback: (version: string) => void) => () => void;
   readClipboard: () => Promise<string>;
   preflight: (force?: boolean) => Promise<PreflightReport>;
   updateYtDlp: () => Promise<ToolUpdateStatus>;
@@ -35,7 +40,8 @@ export interface RipperBridge {
   deleteJob: (jobId: string) => Promise<ExtractionJobRecord[]>;
   trimSource: (jobId: string) => Promise<TrimSource>;
   applyTrim: (payload: ApplyTrimInput) => Promise<ExtractionJobRecord>;
-  clearFinished: () => Promise<ExtractionJobRecord[]>;
+  /** Removes these jobs, skipping any that are no longer finished. */
+  clearFinished: (jobIds: string[]) => Promise<ExtractionJobRecord[]>;
   clearHistory: () => Promise<ExtractionJobRecord[]>;
   resolveCandidates: (payload: ResolveCandidatesInput) => Promise<ResolveCandidatesOutput>;
   chooseMetadata: (payload: ChooseMetadataInput) => Promise<ExtractionJobRecord>;
@@ -44,7 +50,7 @@ export interface RipperBridge {
   toggleWindowMaximize: () => Promise<boolean>;
   onOpenSettings: (callback: () => void) => () => void;
   onPasteAndRip: (callback: () => void) => () => void;
-  subscribeJobEvents: (callback: (event: JobEvent) => void) => Promise<() => Promise<void>>;
+  subscribeJobEvents: (callback: (event: JobEvent) => void) => Promise<() => void>;
 }
 
 declare global {

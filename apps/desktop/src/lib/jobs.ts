@@ -22,6 +22,10 @@ export function isCancelable(job: ExtractionJobRecord): boolean {
   return isActive(job) || needsReview(job);
 }
 
+export function isFinished(job: ExtractionJobRecord): boolean {
+  return job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+}
+
 /** Waiting on the user: either a tag choice or a trim. */
 export function needsReview(job: ExtractionJobRecord): boolean {
   return job.status === "awaiting_user_choice" || job.status === "awaiting_trim";
@@ -31,16 +35,21 @@ export function isVideo(job: ExtractionJobRecord): boolean {
   return job.request.qualityMode === "video_mp4";
 }
 
+/** A saved song whose tags are being changed. It stays among the finished ones meanwhile. */
+function isRetagging(job: ExtractionJobRecord): boolean {
+  return job.status === "tagging" && Boolean(job.outputPath);
+}
+
 export function inView(job: ExtractionJobRecord, view: ViewId): boolean {
   switch (view) {
     case "all":
       return true;
     case "active":
-      return isActive(job);
+      return isActive(job) && !isRetagging(job);
     case "review":
       return needsReview(job);
     case "finished":
-      return job.status === "completed";
+      return job.status === "completed" || isRetagging(job);
     case "failed":
       return job.status === "failed" || job.status === "cancelled";
   }
@@ -93,7 +102,16 @@ export function displayTitle(job: ExtractionJobRecord): string {
 
 export function displaySubtitle(job: ExtractionJobRecord): string {
   if (!job.videoInfo && !job.selectedMetadata) {
-    return job.status === "failed" ? "Couldn't fetch details" : "Getting details…";
+    switch (job.status) {
+      case "queued":
+        return "Starts when another download is done";
+      case "failed":
+        return "Couldn't fetch details";
+      case "cancelled":
+        return "Stopped before its details loaded";
+      default:
+        return "Getting details…";
+    }
   }
   if (isVideo(job)) {
     return job.videoInfo?.channel || job.videoInfo?.uploader || "Video";
@@ -116,6 +134,12 @@ export const FORMAT_DESCRIPTIONS: Record<QualityMode, string> = {
   mp3_320_export: "Converted to MP3 at 320 kbps, plays everywhere",
   video_mp4: "Video and audio as an MP4 file"
 };
+
+export const FORMAT_OPTIONS: Array<{ id: QualityMode; label: string; title: string }> = [
+  { id: "source_fidelity", label: FORMAT_LABELS.source_fidelity, title: FORMAT_DESCRIPTIONS.source_fidelity },
+  { id: "mp3_320_export", label: FORMAT_LABELS.mp3_320_export, title: FORMAT_DESCRIPTIONS.mp3_320_export },
+  { id: "video_mp4", label: FORMAT_LABELS.video_mp4, title: FORMAT_DESCRIPTIONS.video_mp4 }
+];
 
 export function formatBytes(bytes: number | undefined): string {
   if (bytes === undefined || !Number.isFinite(bytes)) {
@@ -219,8 +243,4 @@ export function fileName(filePath: string | undefined): string {
   }
   const parts = filePath.split(/[\\/]/);
   return parts[parts.length - 1] ?? filePath;
-}
-
-export function looksLikeUrl(text: string): boolean {
-  return /^https?:\/\/\S+$/i.test(text.trim());
 }
