@@ -14,6 +14,8 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Many tests run ffmpeg, which is several times slower on GitHub's Intel Macs.
+    testTimeout: 30_000,
     include: ["src/**/*.test.ts"]
   }
 });
