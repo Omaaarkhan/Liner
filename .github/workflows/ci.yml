@@ -5,13 +5,31 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+# A newer push to the same pull request makes the older run pointless.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          # An Intel Mac, because GitHub's Apple Silicon machines can stay unavailable
+          # for hours. The name stays: the rule that protects main asks for it.
+          - name: macos-latest
+            runner: macos-15-intel
+          - name: windows-latest
+            runner: windows-latest
+          - name: ubuntu-latest
+            runner: ubuntu-latest
+    name: check (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -23,3 +41,6 @@ jobs:
       - run: npm run build -w packages/core
       - run: npm run lint
       - run: npm test
+      # The installers are only built for a release, so make sure here that the app itself builds.
+      - run: npm run build:main -w apps/desktop
+      - run: npm run build:renderer -w apps/desktop

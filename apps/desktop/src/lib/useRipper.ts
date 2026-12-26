@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ExtractionJobRecord, JobEvent, PreflightReport, QualityMode, Settings } from "@audio-ripper/shared";
 import type { RipperBridge } from "../vite-env";
+import { isFinished, needsReview } from "./jobs";
+import { errorText } from "./text";
 
 export interface Toast {
   id: number;
@@ -10,16 +12,15 @@ export interface Toast {
 }
 
 const UNDO_WINDOW_MS = 5000;
+let lastToastId = 0;
 
 function sortJobs(list: ExtractionJobRecord[]): ExtractionJobRecord[] {
   return [...list].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
 }
 
+/** Adds or replaces a job. The record always carries its whole log, so nothing needs merging. */
 function upsert(list: ExtractionJobRecord[], job: ExtractionJobRecord): ExtractionJobRecord[] {
-  const existing = list.find((item) => item.jobId === job.jobId);
-  // Status events may arrive before a log batch for the same job; keep the longer log.
-  const merged = existing && existing.logs.length > job.logs.length ? { ...job, logs: existing.logs, progress: job.progress ?? existing.progress } : job;
-  return sortJobs([merged, ...list.filter((item) => item.jobId !== job.jobId)]);
+  return sortJobs([job, ...list.filter((item) => item.jobId !== job.jobId)]);
 }
 
 /** All app state that comes from the main process, plus the actions that change it. */
@@ -28,13 +29,15 @@ export function useRipper(bridge: RipperBridge | undefined) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
+  const [newerVersion, setNewerVersion] = useState<string | undefined>();
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const toastTimer = useRef<number | undefined>(undefined);
   const settingsTimer = useRef<number | undefined>(undefined);
 
   const showToast = useCallback((message: string, action?: { label: string; run: () => void }) => {
     window.clearTimeout(toastTimer.current);
-    const next: Toast = { id: Date.now(), message, actionLabel: action?.label, onAction: action?.run };
+    lastToastId += 1;
+    const next: Toast = { id: lastToastId, message, actionLabel: action?.label, onAction: action?.run };
     setToast(next);
     toastTimer.current = window.setTimeout(() => setToast((current) => (current?.id === next.id ? null : current)), UNDO_WINDOW_MS);
   }, []);
@@ -46,7 +49,7 @@ export function useRipper(bridge: RipperBridge | undefined) {
       return undefined;
     }
     let disposed = false;
-    let unsubscribe: (() => Promise<void>) | undefined;
+    let unsubscribe: (() => void) | undefined;
 
     const handleEvent = (event: JobEvent): void => {
       if (event.type === "job-status") {
@@ -62,20 +65,24 @@ export function useRipper(bridge: RipperBridge | undefined) {
 
     void bridge.subscribeJobEvents(handleEvent).then((handler) => {
       if (disposed) {
-        void handler();
+        handler();
       } else {
         unsubscribe = handler;
       }
     });
-    void bridge.listJobs().then((list) => !disposed && setJobs(sortJobs(list)));
-    void bridge.getSettings().then((loaded) => !disposed && setSettings(loaded));
-    void bridge.preflight().then((report) => !disposed && setPreflight(report));
+    const onLoadError = (error: unknown): void => showToast(errorText(error, "Something didn't load. Quit Liner and open it again."));
+    bridge.listJobs().then((list) => !disposed && setJobs(sortJobs(list)), onLoadError);
+    bridge.getSettings().then((loaded) => !disposed && setSettings(loaded), onLoadError);
+    bridge.preflight().then((report) => !disposed && setPreflight(report), onLoadError);
+    bridge.appInfo().then((info) => !disposed && setNewerVersion(info.newerVersion), onLoadError);
+    const offUpdate = bridge.onUpdateAvailable(setNewerVersion);
 
     return () => {
       disposed = true;
-      void unsubscribe?.();
+      unsubscribe?.();
+      offUpdate();
     };
-  }, [bridge]);
+  }, [bridge, showToast]);
 
   const visibleJobs = useMemo(() => jobs.filter((job) => !hidden.has(job.jobId)), [jobs, hidden]);
 
@@ -96,7 +103,7 @@ export function useRipper(bridge: RipperBridge | undefined) {
         setJobs((current) => upsert(current, job));
         return job;
       } catch (error) {
-        showToast(error instanceof Error ? error.message : "Could not start the download.");
+        showToast(errorText(error, "Could not start the download."));
         return undefined;
       }
     },
@@ -121,39 +128,36 @@ export function useRipper(bridge: RipperBridge | undefined) {
     [bridge, showToast]
   );
 
+  const unhide = useCallback((ids: string[]) => {
+    setHidden((current) => {
+      const next = new Set(current);
+      for (const id of ids) {
+        next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
   /** Hides jobs right away and removes them for real unless the user presses Undo. */
   const removeWithUndo = useCallback(
     (ids: string[], message: string, commit: () => Promise<ExtractionJobRecord[]>) => {
       setHidden((current) => new Set([...current, ...ids]));
-      let undone = false;
       const timer = window.setTimeout(() => {
-        if (undone) {
-          return;
-        }
-        void commit().then((list) => {
-          setJobs(sortJobs(list));
-          setHidden((current) => {
-            const next = new Set(current);
-            ids.forEach((id) => next.delete(id));
-            return next;
-          });
-        });
+        commit()
+          .then((list) => setJobs(sortJobs(list)))
+          .catch((error: unknown) => showToast(errorText(error, "That could not be removed.")))
+          .finally(() => unhide(ids));
       }, UNDO_WINDOW_MS);
       showToast(message, {
         label: "Undo",
         run: () => {
-          undone = true;
           window.clearTimeout(timer);
-          setHidden((current) => {
-            const next = new Set(current);
-            ids.forEach((id) => next.delete(id));
-            return next;
-          });
+          unhide(ids);
           setToast(null);
         }
       });
     },
-    [showToast]
+    [showToast, unhide]
   );
 
   const removeJob = useCallback(
@@ -161,27 +165,53 @@ export function useRipper(bridge: RipperBridge | undefined) {
       if (!bridge) {
         return;
       }
-      removeWithUndo([job.jobId], "Removed from the list. The file stays on disk.", () => bridge.deleteJob(job.jobId));
+      let message = "Removed from the list.";
+      if (job.outputPath) {
+        message = "Removed from the list. The file stays on disk.";
+      } else if (needsReview(job)) {
+        message = "Download discarded. It wasn't saved to your library yet.";
+      }
+      removeWithUndo([job.jobId], message, () => bridge.deleteJob(job.jobId));
     },
     [bridge, removeWithUndo]
   );
 
-  const clearFinished = useCallback(() => {
-    if (!bridge) {
-      return;
-    }
-    const ids = jobs.filter((job) => ["completed", "failed", "cancelled"].includes(job.status)).map((job) => job.jobId);
-    if (ids.length === 0) {
-      return;
-    }
-    removeWithUndo(ids, `Cleared ${ids.length} finished ${ids.length === 1 ? "download" : "downloads"}.`, () => bridge.clearFinished());
-  }, [bridge, jobs, removeWithUndo]);
+  /** Clears the finished jobs among these, which are the ones on screen. */
+  const clearFinished = useCallback(
+    (shown: ExtractionJobRecord[]) => {
+      const ids: string[] = [];
+      for (const job of shown) {
+        if (isFinished(job)) {
+          ids.push(job.jobId);
+        }
+      }
+      if (!bridge || ids.length === 0) {
+        return;
+      }
+      const count = ids.length === 1 ? "1 download" : `${ids.length} downloads`;
+      removeWithUndo(ids, `Cleared ${count} from the list. Saved files stay on disk.`, () => bridge.clearFinished(ids));
+    },
+    [bridge, removeWithUndo]
+  );
 
-  const refreshPreflight = useCallback(async () => {
-    if (bridge) {
-      setPreflight(await bridge.preflight(true));
-    }
-  }, [bridge]);
+  /** Drops a job without asking, because a new try has taken its place. */
+  const replaceJob = useCallback(
+    async (jobId: string) => {
+      if (bridge) {
+        setJobs(sortJobs(await bridge.deleteJob(jobId)));
+      }
+    },
+    [bridge]
+  );
+
+  const refreshPreflight = useCallback(
+    async (force = false) => {
+      if (bridge) {
+        setPreflight(await bridge.preflight(force));
+      }
+    },
+    [bridge]
+  );
 
   return {
     jobs: visibleJobs,
@@ -194,7 +224,8 @@ export function useRipper(bridge: RipperBridge | undefined) {
     changeSettings,
     removeJob,
     clearFinished,
+    replaceJob,
     refreshPreflight,
-    setPreflight
+    newerVersion
   };
 }

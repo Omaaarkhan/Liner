@@ -4,11 +4,16 @@ name: Release
 # them to a GitHub release.
 #
 # - Weekly (Tuesday 14:00 UTC, the day after Dependabot's Monday PRs merge):
-#   if main has commits since the latest v* tag, tag the next patch version
-#   and release it. If nothing changed, it does nothing.
+#   if main has commits since the latest v* tag, release the next patch version.
+#   If nothing changed, it does nothing.
 # - Run it by hand from the Actions tab: leave "tag" empty to release the next
 #   patch version now, or give an existing tag to rebuild its files.
+# - Run it by hand on another branch to try that branch out: it builds the
+#   installers and keeps them with the run, without a tag or a release.
 # - Pushing a v* tag yourself also releases that tag.
+#
+# A new version's tag is only created after every installer has been built, so a
+# failed build leaves nothing behind and the next run starts clean.
 on:
   schedule:
     - cron: "0 14 * * 2"
@@ -17,27 +22,32 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to rebuild, e.g. v0.2.3. Leave empty to release the next patch version from main."
+        description: "Existing tag to rebuild, e.g. v0.2.3. Leave empty to release the next patch version from main, or to test another branch."
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # true: publish the release as soon as it is built. false: leave it as a draft.
   PUBLISH: "true"
 
 concurrency:
-  group: release
+  # Test builds of a branch don't hold up a release.
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      tag: ${{ steps.pick.outputs.tag }}
+      # The commit to build.
+      sha: ${{ steps.pick.outputs.sha }}
       version: ${{ steps.pick.outputs.version }}
+      # Empty for a test build, which is not released.
+      tag: ${{ steps.pick.outputs.tag }}
       skip: ${{ steps.pick.outputs.skip }}
     steps:
       - uses: actions/checkout@v7
@@ -46,31 +56,41 @@ jobs:
       - id: pick
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
         run: |
           set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          # The newest full release; tags such as v0.3.0-beta.1 don't count.
+          last=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          IFS=. read -r major minor patch <<< "${last#v}"
+          next="${major:-0}.${minor:-0}.$(( ${patch:-0} + 1 ))"
+
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
           elif [ -n "${INPUT_TAG}" ]; then
             tag="${INPUT_TAG}"
-            git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "Tag ${tag} does not exist"; exit 1; }
+            sha=$(git rev-parse -q --verify "refs/tags/${tag}^{commit}") || { echo "Tag ${tag} does not exist"; exit 1; }
+            version="${tag#v}"
+          elif [ "${GITHUB_REF_NAME}" != "${DEFAULT_BRANCH}" ]; then
+            tag=""
+            version="${next}-test.${GITHUB_RUN_NUMBER}"
+          elif [ -n "${last}" ] && [ -z "$(git rev-list "${last}..HEAD")" ]; then
+            echo "No new commits since ${last}; nothing to release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           else
-            last=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
-            if [ -n "${last}" ] && [ -z "$(git rev-list "${last}..HEAD")" ]; then
-              echo "No new commits since ${last}; nothing to release."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            IFS=. read -r major minor patch <<< "${last#v}"
-            tag="v${major:-0}.${minor:-0}.$(( ${patch:-0} + 1 ))"
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${tag}" -m "Liner ${tag}"
-            git push origin "${tag}"
+            tag="v${next}"
+            version="${next}"
           fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "Releasing ${tag}"
+
+          {
+            echo "sha=${sha}"
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "skip=false"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building ${version} from ${sha} (${tag:-test build, no release})"
 
   build:
     needs: prepare
@@ -79,34 +99,73 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest      # Apple Silicon .dmg
+          # Both Mac versions are built on an Intel Mac. GitHub's Apple Silicon
+          # machines can stay unavailable for hours, which held up v0.2.9.
+          - name: mac-arm64
+            os: macos-15-intel
             script: package:mac
-          - os: macos-15-intel    # Intel .dmg
+            arch: arm64
+          - name: mac-x64
+            os: macos-15-intel
             script: package:mac
-          - os: windows-latest    # x64 installer .exe
+            arch: x64
+          - name: win-x64
+            os: windows-latest
             script: package:win
+            arch: x64
+    name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
+      # Tags up to v0.2.9 can't prepare the tools for another architecture yet, so
+      # rebuilding one of them borrows that script from this workflow's own version.
+      - name: Update the tool script of an older tag
+        if: matrix.name == 'mac-arm64'
+        env:
+          SCRIPT: apps/desktop/scripts/prepare-binaries.mjs
+        run: |
+          set -euo pipefail
+          if ! grep -q YAR_TARGET_ARCH "${SCRIPT}"; then
+            git fetch --depth 1 origin "${GITHUB_SHA}"
+            git show "${GITHUB_SHA}:${SCRIPT}" > "${SCRIPT}"
+          fi
       - run: npm ci
-      # The installers are named after this version, so stamp it from the tag.
+      # The installers are named after this version, so stamp it into the app.
       - run: npm pkg set version=${{ needs.prepare.outputs.version }} -w apps/desktop
         shell: bash
       # electron-builder only publishes when GH_TOKEN is set, so this just builds.
-      - run: npm run ${{ matrix.script }}
+      - run: npm run ${{ matrix.script }} -w apps/desktop -- --${{ matrix.arch }}
+        shell: bash
         env:
+          # Picks the ffmpeg to bundle when it isn't the one for this machine.
+          YAR_TARGET_ARCH: ${{ matrix.arch }}
           # No Developer ID yet: macOS builds get the ad-hoc signature set in
           # electron-builder.yml, and Windows builds stay unsigned.
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Check the Mac app's architecture and signature
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop/release
+        env:
+          ARCH: ${{ matrix.arch == 'x64' && 'x86_64' || matrix.arch }}
+          RESOURCES: Contents/Resources/bin/darwin-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          app=$(ls -d mac*/Liner.app)
+          for file in "Contents/MacOS/Liner" "${RESOURCES}/ffmpeg" "${RESOURCES}/yt-dlp/yt-dlp_macos"; do
+            echo "${file}: $(lipo -archs "${app}/${file}")"
+            lipo -archs "${app}/${file}" | grep -qw "${ARCH}"
+          done
+          codesign --verify --deep --strict --verbose=2 "${app}"
       - uses: actions/upload-artifact@v7
         with:
-          name: installers-${{ matrix.os }}
+          name: installers-${{ matrix.name }}
           if-no-files-found: error
           path: |
             apps/desktop/release/*.dmg
@@ -115,16 +174,41 @@ jobs:
 
   release:
     needs: [prepare, build]
+    if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag the new version
+        run: |
+          set -euo pipefail
+          if existing=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}"); then
+            if [ "${existing}" != "${SHA}" ]; then
+              echo "${TAG} now points at ${existing}, but these installers were built from ${SHA}. Run the workflow again."
+              exit 1
+            fi
+            echo "${TAG} already exists"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Liner ${TAG}" "${SHA}"
+          git push origin "refs/tags/${TAG}"
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: ${{ needs.prepare.outputs.tag }}
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
           draft: ${{ env.PUBLISH != 'true' }}
           generate_release_notes: true
           files: dist/*

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import type { ExtractionJobRecord, TrimRange, TrimSource } from "@audio-ripper/shared";
+import type { Drafts } from "../lib/drafts";
 import { formatClock, isVideo, parseClock } from "../lib/jobs";
+import { errorText } from "../lib/text";
 import { PauseIcon, PlayIcon } from "./Icons";
 
 /** Matches MIN_TRIM_SECONDS in the core. */
@@ -9,6 +11,8 @@ const BAR_PITCH = 3;
 
 interface TrimEditorProps {
   job: ExtractionJobRecord;
+  /** Where the chosen part is kept while the editor is closed. */
+  drafts: Drafts;
   loadSource: (jobId: string) => Promise<TrimSource>;
   onApply: (range: TrimRange | undefined) => Promise<void>;
   onCancel: () => void;
@@ -45,6 +49,8 @@ function wavePath(bars: number[]): string {
 function TimeField({ label, value, onCommit }: { label: string; value: number; onCommit: (seconds: number) => void }) {
   const [text, setText] = useState(formatClock(value));
   const [editing, setEditing] = useState(false);
+  /** Set by Escape, because leaving the field would otherwise apply what was typed. */
+  const cancelled = useRef(false);
 
   useEffect(() => {
     if (!editing) {
@@ -55,11 +61,14 @@ function TimeField({ label, value, onCommit }: { label: string; value: number; o
   const commit = (): void => {
     setEditing(false);
     const parsed = parseClock(text);
-    if (parsed === undefined) {
+    // Passing through without a change must not round the time to tenths.
+    const isUnchanged = text === formatClock(value);
+    if (cancelled.current || parsed === undefined || isUnchanged) {
       setText(formatClock(value));
     } else {
       onCommit(parsed);
     }
+    cancelled.current = false;
   };
 
   return (
@@ -79,8 +88,7 @@ function TimeField({ label, value, onCommit }: { label: string; value: number; o
           if (event.key === "Enter") {
             event.currentTarget.blur();
           } else if (event.key === "Escape") {
-            setText(formatClock(value));
-            setEditing(false);
+            cancelled.current = true;
             event.currentTarget.blur();
           }
         }}
@@ -89,13 +97,14 @@ function TimeField({ label, value, onCommit }: { label: string; value: number; o
   );
 }
 
-export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorProps) {
+export function TrimEditor({ job, drafts, loadSource, onApply, onCancel }: TrimEditorProps) {
   const video = isVideo(job);
   const [source, setSource] = useState<TrimSource | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [range, setRange] = useState<TrimRange>({ start: 0, end: job.videoInfo?.duration ?? 0 });
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
+  const [playbackFailed, setPlaybackFailed] = useState(false);
   const [saving, setSaving] = useState<"clip" | "whole" | null>(null);
   const [width, setWidth] = useState(320);
   const mediaRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
@@ -120,17 +129,25 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
           return;
         }
         setSource(loaded);
-        setRange({ start: 0, end: loaded.duration });
+        setRange(drafts.trims.get(job.jobId) ?? { start: 0, end: loaded.duration });
       })
       .catch((error: unknown) => {
         if (!cancelled) {
-          setLoadError(error instanceof Error ? error.message : "The download could not be read.");
+          setLoadError(errorText(error, "The download could not be read."));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [job.jobId, loadSource]);
+  }, [drafts, job.jobId, loadSource]);
+
+  const changeRange = useCallback(
+    (next: TrimRange) => {
+      setRange(next);
+      drafts.trims.set(job.jobId, next);
+    },
+    [drafts, job.jobId]
+  );
 
   useEffect(() => {
     const track = trackRef.current;
@@ -209,24 +226,54 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
   const setStart = useCallback(
     (seconds: number) => {
       const start = clamp(seconds, 0, rangeRef.current.end - MIN_LENGTH);
-      setRange((current) => ({ ...current, start }));
+      changeRange({ start, end: rangeRef.current.end });
       if (!playing) {
         seek(start);
       }
     },
-    [playing, seek]
+    [changeRange, playing, seek]
   );
 
   const setEnd = useCallback(
     (seconds: number) => {
       const end = clamp(seconds, rangeRef.current.start + MIN_LENGTH, duration);
-      setRange((current) => ({ ...current, end }));
+      changeRange({ start: rangeRef.current.start, end });
       if (!playing) {
         seek(end);
       }
     },
-    [duration, playing, seek]
+    [changeRange, duration, playing, seek]
   );
+
+  /**
+   * An exact start, typed or taken from the playhead. Dragging stops at the other
+   * handle, but someone asking for a start after the end wants the whole part moved.
+   */
+  const placeStart = (seconds: number): void => {
+    const { start, end } = rangeRef.current;
+    if (seconds <= end - MIN_LENGTH) {
+      setStart(seconds);
+      return;
+    }
+    const nextStart = clamp(seconds, 0, duration - MIN_LENGTH);
+    changeRange({ start: nextStart, end: Math.min(duration, nextStart + (end - start)) });
+    if (!playing) {
+      seek(nextStart);
+    }
+  };
+
+  const placeEnd = (seconds: number): void => {
+    const { start, end } = rangeRef.current;
+    if (seconds >= start + MIN_LENGTH) {
+      setEnd(seconds);
+      return;
+    }
+    const nextEnd = clamp(seconds, MIN_LENGTH, duration);
+    changeRange({ start: Math.max(0, nextEnd - (end - start)), end: nextEnd });
+    if (!playing) {
+      seek(nextEnd);
+    }
+  };
 
   const timeAt = (clientX: number): number => {
     const rect = trackRef.current?.getBoundingClientRect();
@@ -271,7 +318,7 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
     } else if (current.mode === "move") {
       const length = range.end - range.start;
       const start = clamp(at - current.offset, 0, duration - length);
-      setRange({ start, end: start + length });
+      changeRange({ start, end: start + length });
       if (!playing) {
         seek(start);
       }
@@ -310,12 +357,16 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
       return;
     }
     if (event.key === " ") {
+      if ((event.target as HTMLElement).closest("button")) {
+        // Space presses the button that has the focus, as everywhere else.
+        return;
+      }
       event.preventDefault();
       togglePlay();
     } else if (event.key.toLowerCase() === "i") {
-      setStart(playhead);
+      placeStart(playhead);
     } else if (event.key.toLowerCase() === "o") {
-      setEnd(playhead);
+      placeEnd(playhead);
     }
   };
 
@@ -334,11 +385,12 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
   const untouched = range.start <= 0.05 && range.end >= duration - 0.05;
 
   return (
-    <div className="trim" onKeyDown={onKeyDown}>
+    // Focusable, so the shortcuts work after a click on the waveform.
+    <div className="trim" tabIndex={-1} onKeyDown={onKeyDown}>
       {video ? (
         <div className="trim-preview">
           {source ? (
-            <video ref={mediaRef} src={source.mediaUrl} preload="auto" playsInline onClick={togglePlay} onPause={() => setPlaying(false)} />
+            <video ref={mediaRef} src={source.mediaUrl} preload="auto" playsInline onClick={togglePlay} onPause={() => setPlaying(false)} onError={() => setPlaybackFailed(true)} />
           ) : job.videoInfo?.thumbnail ? (
             <img src={job.videoInfo.thumbnail} alt="" />
           ) : null}
@@ -363,7 +415,7 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
               />
             </div>
           ) : null}
-          <audio ref={mediaRef} src={source.mediaUrl} preload="auto" onPause={() => setPlaying(false)} />
+          <audio ref={mediaRef} src={source.mediaUrl} preload="auto" onPause={() => setPlaying(false)} onError={() => setPlaybackFailed(true)} />
         </>
       ) : null}
 
@@ -433,6 +485,8 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
         </div>
       )}
 
+      {playbackFailed ? <p className="muted">This download can't be played here, but it can still be cut.</p> : null}
+
       {source ? (
         <div className="trim-controls">
           <button type="button" className="play-button" onClick={togglePlay} aria-label={playing ? "Pause" : "Play selection"} title="Space">
@@ -442,10 +496,10 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
             {formatClock(playhead)}
           </span>
           <span className="trim-shortcuts muted">
-            <button type="button" className="link-button" onClick={() => setStart(playhead)} title="I">
+            <button type="button" className="link-button" onClick={() => placeStart(playhead)} title="I">
               Start here
             </button>
-            <button type="button" className="link-button" onClick={() => setEnd(playhead)} title="O">
+            <button type="button" className="link-button" onClick={() => placeEnd(playhead)} title="O">
               End here
             </button>
           </span>
@@ -454,12 +508,12 @@ export function TrimEditor({ job, loadSource, onApply, onCancel }: TrimEditorPro
 
       {source ? (
         <div className="trim-times">
-          <TimeField label="Start" value={range.start} onCommit={setStart} />
+          <TimeField label="Start" value={range.start} onCommit={placeStart} />
           <div className="trim-length">
             <span>Length</span>
             <output>{formatClock(length)}</output>
           </div>
-          <TimeField label="End" value={range.end} onCommit={setEnd} />
+          <TimeField label="End" value={range.end} onCommit={placeEnd} />
         </div>
       ) : null}
 

@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import type { DownloadSpeedProfile, PreflightReport, QualityMode, Settings, ThemePreference } from "@audio-ripper/shared";
+import type { DownloadSpeedProfile, PreflightReport, Settings, ThemePreference } from "@audio-ripper/shared";
 import type { RipperBridge } from "../vite-env";
-import { FORMAT_DESCRIPTIONS, FORMAT_LABELS } from "../lib/jobs";
+import { FORMAT_DESCRIPTIONS, FORMAT_OPTIONS } from "../lib/jobs";
+import { errorText } from "../lib/text";
+import { SegmentedControl } from "./SegmentedControl";
 
 interface SettingsSheetProps {
   bridge: RipperBridge;
   settings: Settings;
   preflight: PreflightReport | null;
   onChange: (patch: Partial<Settings>) => void;
-  onPreflight: (report: PreflightReport) => void;
+  onRefreshPreflight: (force?: boolean) => Promise<void>;
+  newerVersion: string | undefined;
+  onOpenReleases: () => void;
   onClose: () => void;
 }
 
@@ -24,9 +28,7 @@ const THEMES: Array<{ id: ThemePreference; label: string }> = [
   { id: "dark", label: "Dark" }
 ];
 
-const FORMATS: QualityMode[] = ["source_fidelity", "mp3_320_export", "video_mp4"];
-
-export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflight, onClose }: SettingsSheetProps) {
+export function SettingsSheet({ bridge, settings, preflight, onChange, onRefreshPreflight, newerVersion, onOpenReleases, onClose }: SettingsSheetProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const [updateMessage, setUpdateMessage] = useState<string>("");
   const [updating, setUpdating] = useState(false);
@@ -38,6 +40,11 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
     void bridge.appInfo().then((info) => setVersion(info.version));
     return () => previous?.focus();
   }, [bridge]);
+
+  // yt-dlp may have been updated since the window opened.
+  useEffect(() => {
+    void onRefreshPreflight().catch(() => undefined);
+  }, [onRefreshPreflight]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -56,14 +63,30 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
     }
   }
 
-  async function updateTools(): Promise<void> {
+  async function runToolCheck(startMessage: string, check: () => Promise<string>): Promise<void> {
     setUpdating(true);
-    setUpdateMessage("Checking GitHub for a newer yt-dlp…");
-    const result = await bridge.updateYtDlp();
-    setUpdateMessage(result.message ?? "");
-    onPreflight(await bridge.preflight());
-    setUpdating(false);
+    setUpdateMessage(startMessage);
+    try {
+      setUpdateMessage(await check());
+    } catch (error) {
+      setUpdateMessage(errorText(error, "That didn't work. Try again later."));
+    } finally {
+      setUpdating(false);
+    }
   }
+
+  const updateTools = (): Promise<void> =>
+    runToolCheck("Checking GitHub for a newer yt-dlp…", async () => {
+      const result = await bridge.updateYtDlp();
+      await onRefreshPreflight();
+      return result.message ?? "";
+    });
+
+  const recheckTools = (): Promise<void> =>
+    runToolCheck("Checking the tools…", async () => {
+      await onRefreshPreflight(true);
+      return "";
+    });
 
   const threshold = Math.round(settings.metadataAutoSelectThreshold * 100);
   const ytdlp = preflight?.binaries.find((item) => item.name === "yt-dlp");
@@ -94,20 +117,7 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
             <div className="setting">
               <span className="setting-label">Default format</span>
               <div className="setting-control">
-                <div className="segmented" role="radiogroup" aria-label="Default format">
-                  {FORMATS.map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      role="radio"
-                      aria-checked={settings.qualityMode === mode}
-                      className={settings.qualityMode === mode ? "is-on" : undefined}
-                      onClick={() => onChange({ qualityMode: mode })}
-                    >
-                      {FORMAT_LABELS[mode]}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl label="Default format" options={FORMAT_OPTIONS} value={settings.qualityMode} onChange={(qualityMode) => onChange({ qualityMode })} />
                 <p className="hint">{FORMAT_DESCRIPTIONS[settings.qualityMode]}</p>
               </div>
             </div>
@@ -164,20 +174,7 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
             <div className="setting">
               <span className="setting-label">Theme</span>
               <div className="setting-control">
-                <div className="segmented" role="radiogroup" aria-label="Theme">
-                  {THEMES.map((theme) => (
-                    <button
-                      key={theme.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={settings.theme === theme.id}
-                      className={settings.theme === theme.id ? "is-on" : undefined}
-                      onClick={() => onChange({ theme: theme.id })}
-                    >
-                      {theme.label}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedControl label="Theme" options={THEMES} value={settings.theme} onChange={(theme) => onChange({ theme })} />
               </div>
             </div>
           </section>
@@ -195,7 +192,12 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
                   <button type="button" className="button small" disabled={updating} onClick={() => void updateTools()}>
                     Check for update
                   </button>
-                  {updateMessage ? <span className="muted">{updateMessage}</span> : null}
+                  {preflight && !preflight.allReady ? (
+                    <button type="button" className="button small" disabled={updating} onClick={() => void recheckTools()}>
+                      Check tools again
+                    </button>
+                  ) : null}
+                  <span className="muted" role="status">{updateMessage}</span>
                 </div>
               </div>
             </div>
@@ -209,7 +211,16 @@ export function SettingsSheet({ bridge, settings, preflight, onChange, onPreflig
               </div>
             </div>
           </section>
-          {version ? <p className="about muted">Version {version}</p> : null}
+          {version ? (
+            <p className="about muted">
+              Version {version}
+              {newerVersion ? (
+                <button type="button" className="link-button" onClick={onOpenReleases}>
+                  Get {newerVersion}
+                </button>
+              ) : null}
+            </p>
+          ) : null}
         </div>
       </div>
     </div>

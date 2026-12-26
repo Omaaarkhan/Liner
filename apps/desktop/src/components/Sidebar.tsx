@@ -12,11 +12,15 @@ const VIEW_ICONS: Record<ViewId, typeof DownloadIcon> = {
 };
 
 interface SidebarProps {
+  /** True while a dialog covers the window. */
+  inert: boolean;
   jobs: ExtractionJobRecord[];
   view: ViewId;
   onViewChange: (view: ViewId) => void;
   settings: Settings | null;
   preflight: PreflightReport | null;
+  newerVersion: string | undefined;
+  onOpenReleases: () => void;
   onOpenFolder: () => void;
   onOpenSettings: () => void;
 }
@@ -25,11 +29,11 @@ function shortenPath(folder: string): string {
   return folder.replace(/^\/Users\/[^/]+/, "~").replace(/^[A-Z]:\\Users\\[^\\]+/i, "~");
 }
 
-function SidebarView({ jobs, view, onViewChange, settings, preflight, onOpenFolder, onOpenSettings }: SidebarProps) {
+function SidebarView({ inert, jobs, view, onViewChange, settings, preflight, newerVersion, onOpenReleases, onOpenFolder, onOpenSettings }: SidebarProps) {
   const toolsMissing = preflight?.binaries.filter((item) => !item.available) ?? [];
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" inert={inert}>
       <div className="sidebar-drag" />
       <nav className="sidebar-nav" aria-label="Downloads">
         {VIEWS.map(({ id, label }) => {
@@ -58,6 +62,11 @@ function SidebarView({ jobs, view, onViewChange, settings, preflight, onOpenFold
         {toolsMissing.length > 0 ? (
           <button type="button" className="tool-warning" onClick={onOpenSettings}>
             {toolsMissing.map((item) => item.name).join(" and ")} can't start. Open Settings to fix.
+          </button>
+        ) : null}
+        {newerVersion ? (
+          <button type="button" className="update-notice" onClick={onOpenReleases} title="Opens the download page">
+            Liner {newerVersion} is available
           </button>
         ) : null}
         {settings ? (

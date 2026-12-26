@@ -1,6 +1,6 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ExtractionJobRecord } from "@audio-ripper/shared";
+import { readJsonFile, writeJsonFile } from "./json-file.js";
 
 const MAX_JOBS = 200;
 const MAX_PERSISTED_LOG_LINES = 100;
@@ -15,6 +15,7 @@ export class HistoryStore {
   private records: ExtractionJobRecord[] | undefined;
   private writeTimer: NodeJS.Timeout | undefined;
   private writing: Promise<void> = Promise.resolve();
+  private writesInProgress = 0;
 
   constructor(baseDir: string) {
     this.filePath = path.join(baseDir, "history.json");
@@ -22,12 +23,8 @@ export class HistoryStore {
 
   async list(): Promise<ExtractionJobRecord[]> {
     if (!this.records) {
-      try {
-        const raw = await readFile(this.filePath, "utf8");
-        this.records = JSON.parse(raw) as ExtractionJobRecord[];
-      } catch {
-        this.records = [];
-      }
+      const saved = await readJsonFile(this.filePath);
+      this.records = Array.isArray(saved) ? saved.filter(isJobRecord) : [];
     }
     return this.records;
   }
@@ -49,12 +46,17 @@ export class HistoryStore {
     this.scheduleWrite();
   }
 
+  /** True while a change has not reached the disk yet. */
+  hasUnsavedChanges(): boolean {
+    return this.writeTimer !== undefined || this.writesInProgress > 0;
+  }
+
   /** Writes any pending changes now. Call before the app quits. */
   async flush(): Promise<void> {
     if (this.writeTimer) {
       clearTimeout(this.writeTimer);
       this.writeTimer = undefined;
-      this.writing = this.writing.then(() => this.writeAll());
+      this.startWrite();
     }
     await this.writing;
   }
@@ -65,18 +67,36 @@ export class HistoryStore {
     }
     this.writeTimer = setTimeout(() => {
       this.writeTimer = undefined;
-      this.writing = this.writing.then(() => this.writeAll()).catch(() => undefined);
+      this.startWrite();
     }, WRITE_DELAY_MS);
+  }
+
+  private startWrite(): void {
+    this.writesInProgress += 1;
+    this.writing = this.writing
+      .then(() => this.writeAll())
+      .catch(() => undefined)
+      .finally(() => {
+        this.writesInProgress -= 1;
+      });
   }
 
   private async writeAll(): Promise<void> {
     const compact = (this.records ?? []).map(toPersisted);
-    await mkdir(path.dirname(this.filePath), { recursive: true });
-    // Write to a temp file and rename so a crash mid-write never leaves broken JSON.
-    const tempPath = `${this.filePath}.tmp`;
-    await writeFile(tempPath, JSON.stringify(compact), "utf8");
-    await rename(tempPath, this.filePath);
+    await writeJsonFile(this.filePath, JSON.stringify(compact));
   }
+}
+
+/** Guards against entries an older or damaged file may hold, which the window could not draw. */
+function isJobRecord(value: unknown): value is ExtractionJobRecord {
+  const job = value as Partial<ExtractionJobRecord> | null;
+  return (
+    typeof job?.jobId === "string" &&
+    typeof job.status === "string" &&
+    typeof job.request?.url === "string" &&
+    Array.isArray(job.logs) &&
+    Array.isArray(job.warnings)
+  );
 }
 
 /** Drops transient and bulky fields: live progress, old log lines, embedded artwork bytes. */

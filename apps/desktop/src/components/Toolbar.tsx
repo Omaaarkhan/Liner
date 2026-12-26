@@ -1,7 +1,8 @@
 import { forwardRef } from "react";
 import type { QualityMode } from "@audio-ripper/shared";
-import { FORMAT_DESCRIPTIONS, FORMAT_LABELS } from "../lib/jobs";
+import { FORMAT_OPTIONS } from "../lib/jobs";
 import { LinkIcon, ScissorsIcon } from "./Icons";
+import { SegmentedControl } from "./SegmentedControl";
 
 interface ToolbarProps {
   url: string;
@@ -14,15 +15,15 @@ interface ToolbarProps {
   pasteShortcut: string;
 }
 
-const FORMATS: QualityMode[] = ["source_fidelity", "mp3_320_export", "video_mp4"];
-
 export const Toolbar = forwardRef<HTMLInputElement, ToolbarProps>(function Toolbar(
   { url, onUrlChange, format, onFormatChange, trim, onTrimChange, onSubmit, pasteShortcut },
   inputRef
 ) {
   return (
+    // noValidate: the app explains what is wrong with a link itself, and fills in a missing https://.
     <form
       className="toolbar"
+      noValidate
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
@@ -34,7 +35,8 @@ export const Toolbar = forwardRef<HTMLInputElement, ToolbarProps>(function Toolb
         <input
           ref={inputRef}
           id="url"
-          type="url"
+          type="text"
+          inputMode="url"
           value={url}
           spellCheck={false}
           autoComplete="off"
@@ -44,31 +46,18 @@ export const Toolbar = forwardRef<HTMLInputElement, ToolbarProps>(function Toolb
         {!url ? <kbd className="url-hint">{pasteShortcut}</kbd> : null}
       </label>
 
-      <div className="segmented" role="radiogroup" aria-label="Format">
-        {FORMATS.map((mode) => (
-          <button
-            key={mode}
-            type="button"
-            role="radio"
-            aria-checked={format === mode}
-            className={format === mode ? "is-on" : undefined}
-            title={FORMAT_DESCRIPTIONS[mode]}
-            onClick={() => onFormatChange(mode)}
-          >
-            {FORMAT_LABELS[mode]}
-          </button>
-        ))}
-      </div>
+      <SegmentedControl label="Format" options={FORMAT_OPTIONS} value={format} onChange={onFormatChange} />
 
       <button
         type="button"
         className={`toggle${trim ? " is-on" : ""}`}
         aria-pressed={trim}
-        title={trim ? "Downloads wait for you to pick the part to keep" : "Pick the part to keep before saving"}
+        aria-label="Trim"
+        title={trim ? "Trim is on: downloads wait for you to pick the part to keep" : "Trim: pick the part to keep before saving"}
         onClick={() => onTrimChange(!trim)}
       >
         <ScissorsIcon />
-        Trim
+        <span className="toggle-label">Trim</span>
       </button>
 
       <button type="submit" className="button primary" disabled={!url.trim()}>

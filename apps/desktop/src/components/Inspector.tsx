@@ -12,6 +12,7 @@ import {
   stageNames,
   statusInfo
 } from "../lib/jobs";
+import type { Drafts } from "../lib/drafts";
 import { ChevronIcon, CopyIcon } from "./Icons";
 import { Thumb } from "./JobList";
 import { ReviewForm } from "./ReviewForm";
@@ -19,13 +20,15 @@ import { TrimEditor } from "./TrimEditor";
 
 interface InspectorProps {
   job: ExtractionJobRecord | null;
+  drafts: Drafts;
   threshold: number;
   revealLabel: string;
-  onApplyMetadata: (job: ExtractionJobRecord, candidate: MetadataCandidate) => Promise<void>;
+  /** Resolves to false when the tags could not be saved. */
+  onApplyMetadata: (job: ExtractionJobRecord, candidate: MetadataCandidate, keepArtwork: boolean) => Promise<boolean>;
   loadTrimSource: (jobId: string) => Promise<TrimSource>;
   onApplyTrim: (job: ExtractionJobRecord, range: TrimRange | undefined) => Promise<void>;
   onCancel: (job: ExtractionJobRecord) => void;
-  onRetry: (job: ExtractionJobRecord) => void;
+  onRetry: (job: ExtractionJobRecord) => Promise<void>;
   onRemove: (job: ExtractionJobRecord) => void;
   onReveal: (job: ExtractionJobRecord) => void;
   onMessage: (message: string) => void;
@@ -137,10 +140,9 @@ function Details({ job }: { job: ExtractionJobRecord }) {
   );
 }
 
-function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimSource, onApplyTrim, onCancel, onRetry, onRemove, onReveal, onMessage }: InspectorProps) {
-  const [editing, setEditing] = useState(false);
-
-  useEffect(() => setEditing(false), [job?.jobId]);
+function InspectorView({ job, drafts, threshold, revealLabel, onApplyMetadata, loadTrimSource, onApplyTrim, onCancel, onRetry, onRemove, onReveal, onMessage }: InspectorProps) {
+  /** The finished job whose tags are being edited. */
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   if (!job) {
     return (
@@ -154,7 +156,12 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
   const running = status.stage >= 0;
   const reviewing = job.status === "awaiting_user_choice" && !isVideo(job);
   const trimming = job.status === "awaiting_trim";
-  const canEditTags = job.status === "completed" && !isVideo(job) && Boolean(job.outputPath) && (job.metadataCandidates?.length ?? 0) > 0;
+  const editing = editingId === job.jobId && !isVideo(job) && Boolean(job.outputPath);
+  const canEditTags = job.status === "completed" && !isVideo(job) && Boolean(job.outputPath);
+  const stopEditing = (): void => {
+    drafts.forget(job.jobId);
+    setEditingId(null);
+  };
 
   return (
     <aside className="inspector" aria-label="Details">
@@ -174,7 +181,7 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
       </header>
 
       <div className="inspector-body">
-        {running ? <Progress job={job} /> : null}
+        {running && !editing ? <Progress job={job} /> : null}
 
         {job.status === "failed" ? (
           <div className="notice tone-bad">
@@ -183,10 +190,24 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
           </div>
         ) : null}
 
+        {job.status === "cancelled" && job.error ? (
+          <div className="notice">
+            <p>{job.error}</p>
+          </div>
+        ) : null}
+
+        {reviewing && job.error ? (
+          <div className="notice tone-bad">
+            <strong>The song couldn't be saved.</strong>
+            <p>{job.error} The download is still here, so you can try again.</p>
+          </div>
+        ) : null}
+
         {trimming ? (
           <TrimEditor
             key={job.jobId}
             job={job}
+            drafts={drafts}
             loadSource={loadTrimSource}
             onApply={(range) => onApplyTrim(job, range)}
             onCancel={() => onCancel(job)}
@@ -197,13 +218,17 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
           <ReviewForm
             key={`${job.jobId}-${editing ? "edit" : "review"}`}
             job={job}
+            drafts={drafts}
             threshold={threshold}
             mode={reviewing ? "review" : "edit"}
-            onApply={async (candidate) => {
-              await onApplyMetadata(job, candidate);
-              setEditing(false);
+            onApply={async (candidate, keepArtwork) => {
+              const saved = await onApplyMetadata(job, candidate, keepArtwork);
+              if (saved) {
+                // Someone may have opened another song's tags meanwhile; leave those open.
+                setEditingId((current) => (current === job.jobId ? null : current));
+              }
             }}
-            onCancel={() => (reviewing ? onCancel(job) : setEditing(false))}
+            onCancel={() => (reviewing ? onCancel(job) : stopEditing())}
             onMessage={onMessage}
           />
         ) : null}
@@ -212,13 +237,13 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
 
         {job.warnings.length > 0 && job.status === "completed" ? (
           <ul className="warnings">
-            {job.warnings.map((warning) => (
-              <li key={warning.code}>{warning.message}</li>
+            {job.warnings.map((warning, index) => (
+              <li key={`${warning.code}-${index}`}>{warning.message}</li>
             ))}
           </ul>
         ) : null}
 
-        <LogDisclosure job={job} onMessage={onMessage} />
+        <LogDisclosure key={`${job.jobId}-${job.status === "failed"}`} job={job} onMessage={onMessage} />
       </div>
 
       {!reviewing && !editing && !trimming ? (
@@ -234,12 +259,12 @@ function InspectorView({ job, threshold, revealLabel, onApplyMetadata, loadTrimS
             </button>
           ) : null}
           {canEditTags ? (
-            <button type="button" className="button" onClick={() => setEditing(true)}>
+            <button type="button" className="button" onClick={() => setEditingId(job.jobId)}>
               Edit tags
             </button>
           ) : null}
           {job.status === "failed" || job.status === "cancelled" ? (
-            <button type="button" className="button primary" onClick={() => onRetry(job)}>
+            <button type="button" className="button primary" onClick={() => void onRetry(job)}>
               Try again
             </button>
           ) : null}

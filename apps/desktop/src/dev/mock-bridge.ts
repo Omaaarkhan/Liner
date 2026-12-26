@@ -1,6 +1,6 @@
 /**
  * A fake desktop bridge so the UI can run in a plain browser with `npm run dev:ui`.
- * No Electron, yt-dlp or network needed. All artists and songs are made up.
+ * No Electron, yt-dlp or network needed. Options in the address: ?platform=win32, ?solid, ?update=0.3.0. All artists and songs are made up.
  */
 import type { ExtractionJobRecord, JobEvent, MetadataCandidate, PreflightReport, Settings } from "@audio-ripper/shared";
 import type { RipperBridge } from "../vite-env";
@@ -226,7 +226,10 @@ const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
 export const mockBridge: RipperBridge = {
   platform: new URLSearchParams(location.search).get("platform") ?? "darwin",
-  appInfo: async () => ({ version: "0.2.0-dev", platform: "darwin" }),
+  solidSidebar: new URLSearchParams(location.search).has("solid"),
+  appInfo: async () => ({ version: "0.2.0", platform: "darwin", newerVersion: new URLSearchParams(location.search).get("update") ?? undefined }),
+  openReleases: async () => undefined,
+  onUpdateAvailable: () => () => undefined,
   readClipboard: async () => "https://www.youtube.com/watch?v=example",
   preflight: async () => clone(preflight),
   updateYtDlp: async () => ({ updated: false, currentVersion: "2026.08.19", latestVersion: "2026.08.19", message: "yt-dlp is up to date." }),
@@ -266,8 +269,8 @@ export const mockBridge: RipperBridge = {
     emit({ type: "job-status", job: clone(job) });
     return clone(job);
   },
-  clearFinished: async () => {
-    jobs = jobs.filter((item) => !["completed", "failed", "cancelled"].includes(item.status));
+  clearFinished: async (jobIds) => {
+    jobs = jobs.filter((item) => !jobIds.includes(item.jobId));
     return clone(jobs);
   },
   clearHistory: async () => {
@@ -277,7 +280,21 @@ export const mockBridge: RipperBridge = {
   resolveCandidates: async () => ({ candidates: reviewCandidates }),
   chooseMetadata: async ({ jobId, candidate }) => {
     const job = jobs.find((item) => item.jobId === jobId)!;
+    const previousStatus = job.status;
+    job.status = "tagging";
+    emit({ type: "job-status", job: clone(job) });
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+    // Type "fail" as the title to see what a failed save looks like.
+    if (candidate.metadata.title === "fail") {
+      job.status = previousStatus;
+      if (previousStatus !== "completed") {
+        job.error = "The disk is full.";
+      }
+      emit({ type: "job-status", job: clone(job) });
+      throw new Error("Error invoking remote method 'metadata:chooseCandidate': Error: The disk is full.");
+    }
     job.status = "completed";
+    job.error = undefined;
     job.selectedMetadata = candidate.metadata;
     job.outputPath = `/Users/you/Music/Liner/${candidate.metadata.artist}/${candidate.metadata.album}/${candidate.metadata.title}.webm`;
     emit({ type: "job-status", job: clone(job) });
@@ -293,7 +310,7 @@ export const mockBridge: RipperBridge = {
   onPasteAndRip: () => () => undefined,
   subscribeJobEvents: async (callback) => {
     listeners.add(callback);
-    return async () => {
+    return () => {
       listeners.delete(callback);
     };
   }

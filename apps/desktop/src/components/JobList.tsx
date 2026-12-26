@@ -1,6 +1,6 @@
 import { memo, type KeyboardEvent } from "react";
 import type { ExtractionJobRecord } from "@audio-ripper/shared";
-import { audioSummary, displaySubtitle, displayTitle, formatDuration, isVideo, needsReview, progressLine, stageNames, statusInfo, VIEWS, type ViewId } from "../lib/jobs";
+import { audioSummary, displaySubtitle, displayTitle, formatDuration, isFinished, isVideo, needsReview, progressLine, stageNames, statusInfo, VIEWS, type ViewId } from "../lib/jobs";
 import { MusicIcon, VideoIcon } from "./Icons";
 
 interface JobListProps {
@@ -9,7 +9,7 @@ interface JobListProps {
   selectedId: string | null;
   onSelect: (jobId: string) => void;
   onRemove: (job: ExtractionJobRecord) => void;
-  onClearFinished: () => void;
+  onClearFinished: (shown: ExtractionJobRecord[]) => void;
   pasteShortcut: string;
 }
 
@@ -57,7 +57,7 @@ const JobRow = memo(function JobRow({
 }) {
   const status = statusInfo(job);
   const running = status.stage >= 0;
-  const detail = running ? progressLine(job) || status.label : job.status === "completed" ? audioSummary(job) : job.error ?? "";
+  const detail = detailFor(job, running);
 
   return (
     <div
@@ -75,7 +75,7 @@ const JobRow = memo(function JobRow({
       </div>
       <div className="job-state">
         {running ? <StageBar job={job} /> : <span className={`pill tone-${status.tone}`}>{status.label}</span>}
-        <span className="job-detail" title={detail}>{running ? detail : job.status === "awaiting_user_choice" ? bestMatchLabel(job) : job.status === "awaiting_trim" ? trimLabel(job) : detail}</span>
+        <span className="job-detail" title={detail}>{detail}</span>
       </div>
     </div>
   );
@@ -87,9 +87,32 @@ function trimLabel(job: ExtractionJobRecord): string {
 }
 
 function bestMatchLabel(job: ExtractionJobRecord): string {
-  const best = job.metadataCandidates?.[0];
-  return best ? `Best match ${Math.round(best.score * 100)}%` : "";
+  const best = job.metadataCandidates?.find((candidate) => candidate.source === "musicbrainz");
+  return best ? `Best match ${Math.round(best.score * 100)}%` : "No match found";
 }
+
+/** The small line under a row's status. */
+function detailFor(job: ExtractionJobRecord, running: boolean): string {
+  if (running) {
+    return progressLine(job) || statusInfo(job).label;
+  }
+  switch (job.status) {
+    case "completed":
+      return audioSummary(job);
+    case "awaiting_trim":
+      return trimLabel(job);
+    case "awaiting_user_choice":
+      return job.error ? "Couldn't be saved yet" : bestMatchLabel(job);
+    default:
+      return job.error ?? "";
+  }
+}
+
+const CLEAR_LABELS: Partial<Record<ViewId, string>> = {
+  all: "Clear finished",
+  finished: "Clear list",
+  failed: "Clear failed"
+};
 
 const EMPTY_COPY: Record<ViewId, { title: string; body: string }> = {
   all: { title: "Nothing downloaded yet", body: "Copy a YouTube or SoundCloud link, then paste it anywhere in this window." },
@@ -104,13 +127,20 @@ export function JobList({ view, jobs, selectedId, onSelect, onRemove, onClearFin
   const running = jobs.filter((job) => statusInfo(job).stage >= 0).length;
   const waiting = jobs.filter(needsReview).length;
   const summary = [running ? `${running} running` : "", waiting ? `${waiting} waiting for you` : ""].filter(Boolean).join(", ");
-  const canClear = (view === "finished" || view === "failed" || view === "all") && jobs.some((job) => ["completed", "failed", "cancelled"].includes(job.status));
+  const clearLabel = jobs.some(isFinished) ? CLEAR_LABELS[view] : undefined;
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     const index = jobs.findIndex((job) => job.jobId === selectedId);
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    const targets: Record<string, number> = {
+      ArrowDown: Math.min(jobs.length - 1, index + 1),
+      ArrowUp: Math.max(0, index - 1),
+      Home: 0,
+      End: jobs.length - 1
+    };
+    const target = targets[event.key];
+    if (target !== undefined) {
       event.preventDefault();
-      const next = jobs[Math.min(jobs.length - 1, Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)))];
+      const next = jobs[target];
       if (next) {
         onSelect(next.jobId);
         (event.currentTarget.querySelector(`[data-job-id="${next.jobId}"]`) as HTMLElement | null)?.focus();
@@ -120,6 +150,9 @@ export function JobList({ view, jobs, selectedId, onSelect, onRemove, onClearFin
       if (job && statusInfo(job).stage < 0) {
         event.preventDefault();
         onRemove(job);
+        // The row takes the focus with it, so hand it to the row selected next.
+        const list = event.currentTarget;
+        window.requestAnimationFrame(() => list.querySelector<HTMLElement>('[aria-selected="true"]')?.focus());
       }
     }
   }
@@ -130,9 +163,9 @@ export function JobList({ view, jobs, selectedId, onSelect, onRemove, onClearFin
         <h1>{title}</h1>
         <div className="list-head-side">
           {summary ? <span className="muted">{summary}</span> : null}
-          {canClear ? (
-            <button type="button" className="button ghost small" onClick={onClearFinished}>
-              Clear finished
+          {clearLabel ? (
+            <button type="button" className="button ghost small" onClick={() => onClearFinished(jobs)}>
+              {clearLabel}
             </button>
           ) : null}
         </div>

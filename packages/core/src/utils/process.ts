@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 
 export interface CommandResult {
   stdout: string;
@@ -52,16 +52,45 @@ export class CommandExecutionError extends Error {
   }
 }
 
+/** How long a cancelled tool gets to stop by itself before it is forced to. */
+const FORCE_KILL_AFTER_MS = 3000;
+/** Give up waiting for a cancelled tool after this, so cancelling always finishes. */
+const ABANDON_AFTER_MS = 6000;
+
+/**
+ * Stops a tool and everything it started. yt-dlp runs ffmpeg as its own child,
+ * which would otherwise keep converting after the download was cancelled.
+ */
+function stopProcessTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+  if (!child.pid) {
+    return;
+  }
+  if (process.platform === "win32") {
+    const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    killer.on("error", () => child.kill());
+    return;
+  }
+  try {
+    // The tool leads its own process group (see `detached` below); a negative id reaches all of it.
+    process.kill(-child.pid, signal);
+  } catch {
+    child.kill(signal);
+  }
+}
+
 export async function runCommand(
   command: string,
   args: string[],
   options: RunCommandOptions = {}
 ): Promise<CommandResult> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+
   const child = spawn(command, args, {
     cwd: options.cwd,
     env: options.env,
-    signal: options.signal,
     stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
     windowsHide: true
   });
 
@@ -70,26 +99,50 @@ export async function runCommand(
   const stdoutLines = options.onStdout ? lineSplitter(options.onStdout) : undefined;
   const stderrLines = options.onStderr ? lineSplitter(options.onStderr) : undefined;
 
-  child.stdout?.on("data", (chunk: Buffer) => {
-    const text = chunk.toString();
+  // Decoding the stream as a whole keeps characters that straddle two chunks intact.
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (text: string) => {
     stdout += text;
     stdoutLines?.push(text);
   });
-
-  child.stderr?.on("data", (chunk: Buffer) => {
-    const text = chunk.toString();
+  child.stderr.on("data", (text: string) => {
     stderr += text;
     stderrLines?.push(text);
   });
 
   return await new Promise<CommandResult>((resolve, reject) => {
+    let forceTimer: NodeJS.Timeout | undefined;
+    let abandonTimer: NodeJS.Timeout | undefined;
+
+    // A cancelled command only settles once the tool is gone, so its files can be deleted.
+    const onAbort = (): void => {
+      stopProcessTree(child, "SIGTERM");
+      forceTimer = setTimeout(() => stopProcessTree(child, "SIGKILL"), FORCE_KILL_AFTER_MS);
+      abandonTimer = setTimeout(() => reject(signal?.reason), ABANDON_AFTER_MS);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanUp = (): void => {
+      signal?.removeEventListener("abort", onAbort);
+      clearTimeout(forceTimer);
+      clearTimeout(abandonTimer);
+    };
+
     child.on("error", (error) => {
-      reject(error);
+      cleanUp();
+      reject(signal?.aborted ? signal.reason : error);
     });
 
     child.on("close", (code) => {
+      cleanUp();
       stdoutLines?.end();
       stderrLines?.end();
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+
       const exitCode = code ?? 1;
       if (exitCode !== 0) {
         reject(new CommandExecutionError(command, args, stderr, exitCode));

@@ -1,6 +1,7 @@
-import { readdir, writeFile } from "node:fs/promises";
+import { readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { DownloadSpeedProfile, JobProgress, QualityMode, YouTubeFormatInfo, YouTubeVideoInfo } from "@audio-ripper/shared";
+import { isPermanentRefusal } from "../utils/errors.js";
 import { runCommand } from "../utils/process.js";
 import { resolveBinaryCommand } from "./binary-paths.js";
 
@@ -37,6 +38,8 @@ interface YtDlpDump extends YtDlpFormat {
   genres?: string[];
   release_year?: number;
   release_date?: string;
+  is_live?: boolean;
+  live_status?: string;
 }
 
 /** A JavaScript runtime yt-dlp may use to solve YouTube's player challenges. */
@@ -59,8 +62,15 @@ export function setYtDlpJsRuntime(runtime: YtDlpJsRuntime | undefined): void {
   jsRuntime = runtime;
 }
 
-function runtimeArgs(): string[] {
-  return jsRuntime ? ["--js-runtimes", `${jsRuntime.name}:${jsRuntime.path}`] : [];
+/** Arguments every yt-dlp call starts with. */
+function commonArgs(): string[] {
+  // Someone who also uses yt-dlp in a terminal may have a config file with options
+  // that break this app, such as --simulate or --download-archive.
+  const args = ["--ignore-config"];
+  if (jsRuntime) {
+    args.push("--js-runtimes", `${jsRuntime.name}:${jsRuntime.path}`);
+  }
+  return args;
 }
 
 function runtimeEnv(): NodeJS.ProcessEnv | undefined {
@@ -138,7 +148,7 @@ function selectBestAudioFormat(formats: YtDlpFormat[] = []): YouTubeFormatInfo {
     : formats.map(toFormatInfo).filter((item): item is YouTubeFormatInfo => Boolean(item));
 
   if (candidates.length === 0) {
-    throw new YouTubeExtractionError("No downloadable formats were returned by yt-dlp.");
+    throw new YouTubeExtractionError("This link has nothing that can be downloaded.");
   }
 
   candidates.sort((a, b) => {
@@ -165,7 +175,7 @@ function selectBestVideoFormat(formats: YtDlpFormat[] = []): YouTubeFormatInfo {
     .filter((format) => format.vcodec && format.vcodec !== "none");
 
   if (videoCandidates.length === 0) {
-    throw new YouTubeExtractionError("No downloadable video formats were returned by yt-dlp.");
+    throw new YouTubeExtractionError("This link has no video. Choose Original or MP3 320 to save its audio.");
   }
 
   videoCandidates.sort((a, b) => {
@@ -193,21 +203,27 @@ async function runYtDlpJsonDump(
 ): Promise<{ dump: YtDlpDump; raw: string }> {
   const ytdlp = resolveBinaryCommand("yt-dlp");
   // --flat-playlist makes a playlist link answer at once instead of extracting every entry.
-  const baseArgs = [...runtimeArgs(), "--dump-single-json", "--no-playlist", "--flat-playlist"];
+  const baseArgs = [...commonArgs(), "--dump-single-json", "--no-playlist", "--flat-playlist"];
   if (qualityMode !== "video_mp4") {
     baseArgs.push("-f", AUDIO_FORMAT_SELECTOR);
   }
   const options = { signal, env: runtimeEnv() };
 
   try {
-    const result = await runCommand(ytdlp, [...baseArgs, url], options);
+    const result = await runCommand(ytdlp, [...baseArgs, "--", url], options);
     return { dump: JSON.parse(result.stdout) as YtDlpDump, raw: result.stdout };
   } catch (error: unknown) {
-    if (signal?.aborted || !isYouTubeUrl(url)) {
+    if (signal?.aborted || !isYouTubeUrl(url) || isPermanentRefusal(error)) {
       throw error;
     }
-    const result = await runCommand(ytdlp, [...baseArgs, "--extractor-args", "youtube:player_client=android", url], options);
-    return { dump: JSON.parse(result.stdout) as YtDlpDump, raw: result.stdout };
+    try {
+      const result = await runCommand(ytdlp, [...baseArgs, "--extractor-args", "youtube:player_client=android", "--", url], options);
+      return { dump: JSON.parse(result.stdout) as YtDlpDump, raw: result.stdout };
+    } catch {
+      // The second client often fails for reasons of its own; the first answer explains the problem.
+      signal?.throwIfAborted();
+      throw error;
+    }
   }
 }
 
@@ -247,6 +263,13 @@ export async function analyzeVideo(
     );
   }
 
+  if (parsed.is_live || parsed.live_status === "is_live") {
+    throw new YouTubeExtractionError("This stream is still live. Paste the link again once it has ended.");
+  }
+  if (parsed.live_status === "is_upcoming") {
+    throw new YouTubeExtractionError("This video hasn't premiered yet. Paste the link again once it's out.");
+  }
+
   if (!parsed.id || !parsed.title || !parsed.webpage_url) {
     throw new YouTubeExtractionError("yt-dlp did not return the required video metadata.");
   }
@@ -275,6 +298,7 @@ export async function analyzeVideo(
       site: parsed.extractor_key ? SITE_NAMES[parsed.extractor_key] ?? parsed.extractor_key : undefined,
       track: parsed.track,
       artist: parsed.artist ?? parsed.artists?.join(", "),
+      artists: parsed.artists,
       album: parsed.album,
       releaseYear: releaseYear(parsed),
       genre: parsed.genres?.[0] ?? parsed.genre
@@ -342,20 +366,32 @@ function fragmentsForProfile(profile: DownloadSpeedProfile): number {
   return 4;
 }
 
+/** Names yt-dlp gives to files it has not finished: partial downloads, their notes, and streams still to be merged. */
+const UNFINISHED_FILE = /\.(part|ytdl|temp)$|\.part-Frag\d+|\.temp\.\w+$|\.f[\w-]+\.\w+$/i;
+
+/** Files an earlier attempt left behind. yt-dlp could resume or merge them into the wrong format. */
+async function removeAttemptFiles(tempDir: string, expectedVideoId: string): Promise<void> {
+  for (const file of await readdir(tempDir)) {
+    if (file.startsWith(`${expectedVideoId}.`)) {
+      await rm(path.join(tempDir, file), { force: true }).catch(() => undefined);
+    }
+  }
+}
+
 async function findDownloadedOutput(tempDir: string, expectedVideoId: string, preferredExt?: string): Promise<string> {
-  const files = await readdir(tempDir);
   const prefix = `${expectedVideoId}.`;
+  const files = (await readdir(tempDir)).filter((file) => file.startsWith(prefix) && !UNFINISHED_FILE.test(file.slice(expectedVideoId.length)));
 
   if (preferredExt) {
-    const preferred = files.find((file) => file.startsWith(prefix) && file.toLowerCase().endsWith(`.${preferredExt.toLowerCase()}`));
+    const preferred = files.find((file) => file.toLowerCase().endsWith(`.${preferredExt.toLowerCase()}`));
     if (preferred) {
       return path.join(tempDir, preferred);
     }
   }
 
-  const first = files.find((file) => file.startsWith(prefix));
+  const first = files[0];
   if (!first) {
-    throw new YouTubeExtractionError("Unable to locate downloaded media file in temporary directory.");
+    throw new YouTubeExtractionError("The download finished, but its file is missing. Try again.");
   }
 
   return path.join(tempDir, first);
@@ -405,11 +441,10 @@ function isNonRetryableDownloadError(error: unknown): boolean {
 }
 
 async function executeDownloadPlans(
-  ytdlp: string,
   plans: DownloadPlan[],
   baseArgs: string[],
   outputTemplate: string,
-  source: { url: string; infoJsonPath?: string },
+  source: { url: string; infoJsonPath?: string; tempDir: string; expectedVideoId: string },
   signal: AbortSignal | undefined,
   onLog: ((line: string) => void) | undefined
 ): Promise<void> {
@@ -418,6 +453,9 @@ async function executeDownloadPlans(
   let lastError: unknown;
 
   for (const plan of uniquePlans) {
+    if (lastError) {
+      await removeAttemptFiles(source.tempDir, source.expectedVideoId);
+    }
     if (plan.notice) {
       onLog?.(plan.notice);
     }
@@ -432,11 +470,12 @@ async function executeDownloadPlans(
       if (source.infoJsonPath && !plan.extractorArgs) {
         args.push("--load-info-json", source.infoJsonPath);
       } else {
-        args.push(source.url);
+        args.push("--", source.url);
       }
 
       try {
-        await runCommand(ytdlp, args, {
+        // Looked up for each attempt, because an update may have replaced yt-dlp meanwhile.
+        await runCommand(resolveBinaryCommand("yt-dlp"), args, {
           signal,
           env: runtimeEnv(),
           onStdout: onLog,
@@ -462,7 +501,6 @@ async function executeDownloadPlans(
 
 export async function downloadAudio(args: DownloadAudioArgs): Promise<string> {
   const outputTemplate = path.join(args.tempDir, "%(id)s.%(ext)s");
-  const ytdlp = resolveBinaryCommand("yt-dlp");
   const speedProfile = args.downloadSpeedProfile ?? "balanced";
   const initialFragments = fragmentsForProfile(speedProfile);
   const attempts = initialFragments > 1 ? [initialFragments, 1] : [1];
@@ -488,11 +526,10 @@ export async function downloadAudio(args: DownloadAudioArgs): Promise<string> {
   ];
 
   await executeDownloadPlans(
-    ytdlp,
     plans,
-    withBundledFfmpeg([...runtimeArgs(), "--no-playlist", ...PROGRESS_ARGS]),
+    withBundledFfmpeg([...commonArgs(), "--no-playlist", ...PROGRESS_ARGS]),
     outputTemplate,
-    { url: args.url, infoJsonPath: args.infoJsonPath },
+    { url: args.url, infoJsonPath: args.infoJsonPath, tempDir: args.tempDir, expectedVideoId: args.expectedVideoId },
     args.signal,
     args.onLog
   );
@@ -512,7 +549,6 @@ export interface DownloadVideoArgs {
 
 export async function downloadVideoAsMp4(args: DownloadVideoArgs): Promise<string> {
   const outputTemplate = path.join(args.tempDir, "%(id)s.%(ext)s");
-  const ytdlp = resolveBinaryCommand("yt-dlp");
   const speedProfile = args.downloadSpeedProfile ?? "balanced";
   const initialFragments = fragmentsForProfile(speedProfile);
   const attempts = initialFragments > 1 ? [initialFragments, 1] : [1];
@@ -538,11 +574,10 @@ export async function downloadVideoAsMp4(args: DownloadVideoArgs): Promise<strin
   ];
 
   await executeDownloadPlans(
-    ytdlp,
     plans,
-    withBundledFfmpeg([...runtimeArgs(), "--no-playlist", "--merge-output-format", "mp4", "--remux-video", "mp4", ...PROGRESS_ARGS]),
+    withBundledFfmpeg([...commonArgs(), "--no-playlist", "--merge-output-format", "mp4", "--remux-video", "mp4", ...PROGRESS_ARGS]),
     outputTemplate,
-    { url: args.url, infoJsonPath: args.infoJsonPath },
+    { url: args.url, infoJsonPath: args.infoJsonPath, tempDir: args.tempDir, expectedVideoId: args.expectedVideoId },
     args.signal,
     args.onLog
   );

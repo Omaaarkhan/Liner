@@ -24,7 +24,7 @@ Screenshots use made-up artists and songs.
 - **Tags you can trust.** Matches come from MusicBrainz. When the best match is below your threshold, the download waits in **Needs review**, where you see what the link's title says next to what will be saved, and can fix any field.
 - **Cover art.** Album covers from the Cover Art Archive, the video frame or SoundCloud artwork, or your own image.
 - **An organised library.** Audio goes to `Artist/Album/NN - Title.ext`, videos to `Videos/Title.mp4`, under a folder you choose.
-- **Stays working.** Sites change often, so the app checks for a new yt-dlp once a day and updates it for you.
+- **Stays working.** Sites change often, so the app checks for a new yt-dlp once a day, verifies the download and updates it for you. When there is a newer Liner, it shows a link to it in the sidebar.
 - **Light and dark**, native window styles on macOS and Windows 11.
 
 Works with YouTube and SoundCloud links. Single videos and tracks only for now: YouTube playlists and channels, and SoundCloud sets, are not supported yet.
@@ -63,7 +63,9 @@ npm run dev
 | `npm run package:mac` | Build a `.dmg` and `.zip` for this Mac's architecture into `apps/desktop/release/` |
 | `npm run package:win` | Build a Windows installer (run on Windows) |
 
-Installers for every platform are built by GitHub Actions when a `v*` tag is pushed (see `.github/workflows/release.yml`). Each platform builds on its own OS because the bundled tools are prepared for the machine doing the build.
+Installers for every platform are built by the Release workflow on GitHub Actions (see `.github/workflows/release.yml`): weekly from `main`, or when a `v*` tag is pushed. To try out a branch, run the workflow by hand on it; it builds the installers and attaches them to the run without releasing anything.
+
+Each platform builds on its own OS because the bundled tools are prepared for the machine doing the build. An Intel Mac can also build the Apple Silicon version: `YAR_TARGET_ARCH=arm64 npm run package:mac -w apps/desktop -- --arm64`.
 
 ### Using your own yt-dlp or ffmpeg
 
